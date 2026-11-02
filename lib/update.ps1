@@ -393,7 +393,7 @@ function switch_version($ctx) {
         # the dependencies of the version that is switched to, not the ones the manifest has now
         $deps = @($installed.depends | Where-Object { $_ -and !(installed $_) } | ForEach-Object { Get-Dependency $_ $installed_architecture } | Where-Object { !(installed $_) } | Select-Object -Unique)
         $deps = @(move_installed_apps $deps $global $independent $suggested $failed $use_cache $check_hash)
-        $deps | ForEach-Object { install_app $_ $installed_architecture $global $suggested $failed $use_cache $check_hash }
+        $deps | ForEach-Object { install_app $_ $installed_architecture $global $suggested $failed $use_cache $check_hash -Updating }
         if (report_failed_deps $installed $app $app_key $failed) { return }
     }
     $ctx.new_architecture = $installed_architecture
@@ -487,7 +487,7 @@ function replace_version($ctx) {
             # Also add missing dependencies
             $apps = @(Get-Dependency $app $architecture) -ne $app
             $apps = @(move_installed_apps $apps $global $independent $suggested $failed $use_cache $check_hash)
-            $apps.Where({ !(installed $_) }) | ForEach-Object { install_app $_ $architecture $global $suggested $failed $use_cache $check_hash }
+            $apps.Where({ !(installed $_) }) | ForEach-Object { install_app $_ $architecture $global $suggested $failed $use_cache $check_hash -Updating }
         }
 
         if (!(report_failed_deps $manifest $app_name $app_key $failed)) {
@@ -495,7 +495,7 @@ function replace_version($ctx) {
                 Move-Item $prepared.dir $dir -ErrorAction Stop
                 $prepared.dir = $dir
             }
-            install_version $app_name $manifest $version $new_architecture $global $bucket $url $suggested $failed $prepared.dir $prepared.fname
+            install_version $app_name $manifest $version $new_architecture $global $bucket $url $suggested $failed $prepared.dir $prepared.fname -Updating
         }
     } catch {
         $failed[$app_key] = $_.Exception.Message
