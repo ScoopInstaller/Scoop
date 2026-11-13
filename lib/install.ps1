@@ -24,6 +24,8 @@ function install_app($app, $architecture, $global, $suggested, $use_cache = $tru
         $check_hash = $false
     }
 
+    $install_start = Get-Date
+
     $architecture = Get-SupportedArchitecture $manifest $architecture
     if ($null -eq $architecture) {
         error "'$app' doesn't support current architecture!"
@@ -50,13 +52,20 @@ function install_app($app, $architecture, $global, $suggested, $use_cache = $tru
     $persist_dir = persistdir $app $global
 
     $fname = Invoke-ScoopDownload $app $version $manifest $bucket $architecture $dir $use_cache $check_hash
-    Invoke-Extraction -Path $dir -Name $fname -Manifest $manifest -ProcessorArchitecture $architecture
+    try {
+        Invoke-Extraction -Path $dir -Name $fname -Manifest $manifest -ProcessorArchitecture $architecture
+    } catch {
+        # antivirus software may have interfered with the extraction (e.g. Windows Defender
+        # quarantining the extracted files mid-extraction); tell the user instead of
+        # surfacing a cryptic archive error
+        abort_extraction_failed $app $dir $install_start $global $_
+    }
     Invoke-HookScript -HookType 'pre_install' -Manifest $manifest -ProcessorArchitecture $architecture
 
     Invoke-Installer -Path $dir -Name $fname -Manifest $manifest -ProcessorArchitecture $architecture -AppName $app -Global:$global
     ensure_install_dir_not_in_path $dir $global
     $dir = link_current $dir
-    create_shims $manifest $dir $global $architecture
+    create_shims $manifest $dir $global $architecture $app
     create_startmenu_shortcuts $manifest $dir $global $architecture
     install_psmodule $manifest $dir $global
     env_add_path $manifest $dir $global $architecture
@@ -67,6 +76,7 @@ function install_app($app, $architecture, $global, $suggested, $use_cache = $tru
     persist_permission $manifest $global
 
     Invoke-HookScript -HookType 'post_install' -Manifest $manifest -ProcessorArchitecture $architecture
+    abort_defender_detected $app $original_dir $install_start $global $manifest $architecture
 
     # save info for uninstall
     save_installed_manifest $app $bucket $dir $url
@@ -173,7 +183,7 @@ function shim_def($item) {
     return $item, (strip_ext (fname $item)), $null
 }
 
-function create_shims($manifest, $dir, $global, $arch) {
+function create_shims($manifest, $dir, $global, $arch, $app) {
     $shims = @(arch_specific 'bin' $manifest $arch)
     $shims | Where-Object { $_ -ne $null } | ForEach-Object {
         $target, $name, $arg = shim_def $_
@@ -189,7 +199,65 @@ function create_shims($manifest, $dir, $global, $arch) {
         if (!$bin) { abort "Can't shim '$target': File doesn't exist." }
 
         shim $bin $global $name (substitute $arg @{ '$dir' = $dir; '$original_dir' = $original_dir; '$persist_dir' = $persist_dir })
+
+        # antivirus software may have quarantined the executable right after it was extracted
+        # (e.g. Windows Defender blocking 'cmdow'), previously this made scoop report
+        # a successful install with a shim pointing to a missing file
+        if (!(Test-Path $bin -PathType Leaf)) {
+            # the shim points to a file that was quarantined: remove it, otherwise a
+            # broken command would be left in the user's PATH
+            rm_shim $name (shimdir $global) $app
+            abort_virus_infected $name $bin $global
+        }
     }
+}
+
+# Windows Defender may detect app files as a virus or potentially unwanted software
+# during the installation and quarantine them, which previously made scoop report
+# a successful install with missing or broken files
+# (https://github.com/ScoopInstaller/Scoop/issues/6108).
+# Defender logs the detection immediately, while the actual quarantining (removal of
+# the files) can happen seconds to minutes later, so file existence checks are not
+# enough to catch it; query the detections for the install directory instead.
+# $manifest and $architecture are optional: when they are given, the shims created
+# for the app are removed before aborting, because they would point to the
+# quarantined files.
+function abort_defender_detected($app, $dir, $since, $global, $manifest, $architecture) {
+    if (!(get_config ANTIVIRUS_CHECK $true)) {
+        debug "The antivirus check is disabled (scoop config antivirus_check false)."
+        return
+    }
+
+    $defender = Get-Service -Name WinDefend -ErrorAction SilentlyContinue
+    if (!$defender -or ($defender.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running)) {
+        debug "Windows Defender is not running, skipping the antivirus check."
+        return
+    }
+
+    $detections = Get-CimInstance -Namespace 'root/microsoft/windows/defender' -ClassName 'MSFT_MpThreatDetection' -ErrorAction SilentlyContinue |
+        Where-Object { $_.InitialDetectionTime -gt $since -and ($_.Resources | Where-Object { is_in_dir $dir ($_ -replace '^\w+:_', '') }) }
+    if (!$detections) { return }
+
+    $files = @($detections | ForEach-Object { $_.Resources } |
+        ForEach-Object { $_ -replace '^\w+:_', '' } |
+        Where-Object { is_in_dir $dir $_ } |
+        Select-Object -Unique)
+
+    # the shims we created point to the quarantined files: remove them, otherwise
+    # a broken command would be left in the user's PATH
+    if ($manifest) {
+        rm_shims $app $manifest $global $architecture
+    }
+
+    abort "'$app' was NOT installed successfully: Windows Defender detected the following files as a virus or potentially unwanted software during the installation and quarantined them:`n  $($files -join "`n  ")`n  Consider adding an exclusion for '$(basedir $global)' in your antivirus software and install '$app' again."
+}
+
+# A failed extraction may be caused by antivirus software quarantining the extracted
+# files while they are being extracted. Tell the user about it, otherwise fail with
+# the original (clean) extraction error message.
+function abort_extraction_failed($app, $dir, $since, $global, $errorRecord) {
+    abort_defender_detected $app $dir $since $global
+    abort $errorRecord.Exception.Message
 }
 
 function rm_shim($name, $shimdir, $app) {
