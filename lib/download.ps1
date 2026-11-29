@@ -351,6 +351,7 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
     $rpcUrl = if ($UseRpc) { "http://127.0.0.1:$rpcPort/jsonrpc" } else { $null }
     $rpcJobs = @()
     $rpcCleanupConfirmed = $true
+    $downloadsComplete = $false
 
     # aria2 input file
     $urlstxt = Join-Path $cachedir "$app.txt"
@@ -547,12 +548,19 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
                     abort $(new_issue_msg $app $bucket 'download failed')
                 }
             }
+
+            $downloadsComplete = $true
         } finally {
-            # remove aria2 input file and unfinished control files when done
-            Remove-Item $urlstxt -Force -ErrorAction SilentlyContinue
-            foreach ($url in $urls) {
-                Remove-Item "$($data.$url.source).aria2*" -Force -ErrorAction SilentlyContinue
+            if ($downloadsComplete) {
+                # remove aria2 input file and control files when downloads finished
+                Remove-Item $urlstxt -Force -ErrorAction SilentlyContinue
+                foreach ($url in $urls) {
+                    Remove-Item "$($data.$url.source).aria2*" -Force -ErrorAction SilentlyContinue
+                }
             }
+            # on failure, keep the unfinished-download markers so the next attempt
+            # resumes the download instead of mistaking the partial cache file for
+            # a completed download
 
             # Revert console encoding
             [Console]::OutputEncoding = $oriConsoleEncoding
