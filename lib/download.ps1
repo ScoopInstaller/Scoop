@@ -350,6 +350,7 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
     $rpcPort = if ($UseRpc) { get_config 'aria2-rpc-port' } else { $null }
     $rpcUrl = if ($UseRpc) { "http://127.0.0.1:$rpcPort/jsonrpc" } else { $null }
     $rpcJobs = @()
+    $rpcCleanupConfirmed = $true
 
     # aria2 input file
     $urlstxt = Join-Path $cachedir "$app.txt"
@@ -476,75 +477,86 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
         $oriConsoleEncoding = [Console]::OutputEncoding
         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
 
-        if ($rpcUrl) {
-            try {
-                Invoke-Aria2RpcDownloads -RpcUrl $rpcUrl -Jobs $rpcJobs
-                $lastexitcode = 0
-            } catch {
-                $lastexitcode = 1
-                warn "aria2 RPC download failed: $($_.Exception.Message)"
+        try {
+            if ($rpcUrl) {
+                try {
+                    $rpcResult = Invoke-Aria2RpcDownloads -RpcUrl $rpcUrl -Jobs $rpcJobs
+                    $rpcCleanupConfirmed = $rpcResult.CleanupConfirmed
+                    $lastexitcode = 0
+                } catch {
+                    $lastexitcode = 1
+                    if ($_.Exception.Data.Contains('CleanupConfirmed')) {
+                        $rpcCleanupConfirmed = [bool]$_.Exception.Data['CleanupConfirmed']
+                    }
+                    warn "aria2 RPC download failed: $($_.Exception.Message)"
+                }
+            } else {
+                Invoke-Command ([scriptblock]::Create($aria2)) | ForEach-Object {
+                    # Skip blank lines
+                    if ([String]::IsNullOrWhiteSpace($_)) { return }
+
+                    # Prevent potential overlapping of text when one line is shorter
+                    $len = $Host.UI.RawUI.WindowSize.Width - $_.Length - 20
+                    $blank = if ($len -gt 0) { ' ' * $len } else { '' }
+                    $color = 'Gray'
+
+                    if ($_.StartsWith('(OK):')) {
+                        $noNewLine = $true
+                        $color = 'Green'
+                    } elseif ($_.StartsWith('[') -and $_.EndsWith(']')) {
+                        $noNewLine = $true
+                        $color = 'Cyan'
+                    } elseif ($_.StartsWith('Download Results:')) {
+                        $noNewLine = $false
+                    }
+
+                    Write-Host "`rDownload: $_$blank" -ForegroundColor $color -NoNewline:$noNewLine
+                }
             }
-        } else {
-            Invoke-Command ([scriptblock]::Create($aria2)) | ForEach-Object {
-                # Skip blank lines
-                if ([String]::IsNullOrWhiteSpace($_)) { return }
+            Write-Host ''
 
-                # Prevent potential overlapping of text when one line is shorter
-                $len = $Host.UI.RawUI.WindowSize.Width - $_.Length - 20
-                $blank = if ($len -gt 0) { ' ' * $len } else { '' }
-                $color = 'Gray'
-
-                if ($_.StartsWith('(OK):')) {
-                    $noNewLine = $true
-                    $color = 'Green'
-                } elseif ($_.StartsWith('[') -and $_.EndsWith(']')) {
-                    $noNewLine = $true
-                    $color = 'Cyan'
-                } elseif ($_.StartsWith('Download Results:')) {
-                    $noNewLine = $false
+            if ($lastexitcode -gt 0) {
+                # Values containing "'" would break the aria2 command itself, so '...' spans are safe redaction boundaries
+                $aria2Diag = if ($rpcUrl) { 'aria2 RPC download' } else { $aria2 -replace "--all-proxy-passwd='[^']*'", "--all-proxy-passwd='***'" -replace "--header='Cookie:[^']*'", "--header='Cookie: ***'" }
+                $urlstxtDiag = $urlstxt_content -replace '(?<u>(?:https?|ftp)\S*?)\?\S*', '${u}?***'
+                if (-not (get_config ARIA2-FALLBACK-ENABLED $true)) {
+                    error "Download failed! (Error $lastexitcode) $(aria_exit_code $lastexitcode)"
+                    error $urlstxtDiag
+                    error $aria2Diag
+                    abort $(new_issue_msg $app $bucket 'download via aria2 failed')
                 }
 
-                Write-Host "`rDownload: $_$blank" -ForegroundColor $color -NoNewline:$noNewLine
-            }
-        }
-        Write-Host ''
+                warn "Download failed! (Error $lastexitcode) $(aria_exit_code $lastexitcode)"
+                warn $urlstxtDiag
+                warn $aria2Diag
 
-        if ($lastexitcode -gt 0) {
-            # Values containing "'" would break the aria2 command itself, so '...' spans are safe redaction boundaries
-            $aria2Diag = if ($rpcUrl) { 'aria2 RPC download' } else { $aria2 -replace "--all-proxy-passwd='[^']*'", "--all-proxy-passwd='***'" -replace "--header='Cookie:[^']*'", "--header='Cookie: ***'" }
-            $urlstxtDiag = $urlstxt_content -replace '(?<u>(?:https?|ftp)\S*?)\?\S*', '${u}?***'
-            if (-not (get_config ARIA2-FALLBACK-ENABLED $true)) {
-                error "Download failed! (Error $lastexitcode) $(aria_exit_code $lastexitcode)"
-                error $urlstxtDiag
-                error $aria2Diag
-                abort $(new_issue_msg $app $bucket 'download via aria2 failed')
-            }
-
-            warn "Download failed! (Error $lastexitcode) $(aria_exit_code $lastexitcode)"
-            warn $urlstxtDiag
-            warn $aria2Diag
-
-            Write-Host 'Fallback to default downloader...'
-
-            try {
-                foreach ($url in $urls) {
-                    Invoke-CachedDownload $app $version $url "$($data.$url.target)" $cookies $use_cache
+                if ($rpcUrl -and -not $rpcCleanupConfirmed) {
+                    error 'aria2 RPC downloads could not be confirmed stopped, so fallback is disabled to avoid corrupting the cache.'
+                    abort $(new_issue_msg $app $bucket 'download via aria2 failed')
                 }
-            } catch {
-                Write-Host $_ -ForegroundColor DarkRed
-                error "URL $url is not valid"
-                abort $(new_issue_msg $app $bucket 'download failed')
-            }
-        }
 
-        # remove aria2 input file when done
-        if (Test-Path $urlstxt, "$($data.$url.source).aria2*") {
+                Write-Host 'Fallback to default downloader...'
+
+                try {
+                    foreach ($url in $urls) {
+                        Invoke-CachedDownload $app $version $url "$($data.$url.target)" $cookies $use_cache
+                    }
+                } catch {
+                    Write-Host $_ -ForegroundColor DarkRed
+                    error "URL $url is not valid"
+                    abort $(new_issue_msg $app $bucket 'download failed')
+                }
+            }
+        } finally {
+            # remove aria2 input file and unfinished control files when done
             Remove-Item $urlstxt -Force -ErrorAction SilentlyContinue
-            Remove-Item "$($data.$url.source).aria2*" -Force -ErrorAction SilentlyContinue
-        }
+            foreach ($url in $urls) {
+                Remove-Item "$($data.$url.source).aria2*" -Force -ErrorAction SilentlyContinue
+            }
 
-        # Revert console encoding
-        [Console]::OutputEncoding = $oriConsoleEncoding
+            # Revert console encoding
+            [Console]::OutputEncoding = $oriConsoleEncoding
+        }
     }
 
     foreach ($url in $urls) {
@@ -600,9 +612,85 @@ function Invoke-Aria2RpcRequest ($RpcUrl, $Method, $Params) {
 
     $response = Invoke-RestMethod -Uri $RpcUrl -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 30 -ErrorAction Stop
     if ($response.error) {
-        throw "aria2 RPC error $($response.error.code): $($response.error.message)"
+        $rpcException = [System.Exception]::new("aria2 RPC error $($response.error.code): $($response.error.message)")
+        $rpcException.Data['RejectedByAria2'] = $true
+        throw $rpcException
     }
     return $response.result
+}
+
+function New-Aria2RpcGid {
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        while ($true) {
+            $bytes = New-Object byte[] 8
+            $rng.GetBytes($bytes)
+            $gid = ($bytes | ForEach-Object { $_.ToString('x2') }) -join ''
+            if ($gid -ne '0000000000000000') {
+                return $gid
+            }
+        }
+    } finally {
+        if ($rng) { $rng.Dispose() }
+    }
+}
+
+function Get-Aria2RpcParams ($Prefix, [object[]]$Args = @()) {
+    $params = @()
+    if ($Prefix) { $params += $Prefix }
+    if ($Args) { $params += $Args }
+    return ,$params
+}
+
+function Test-Aria2RpcGidConflict ($Message) {
+    if (!$Message) { return $false }
+
+    return ($Message -match '(?i)\bgid\b') -and ($Message -match '(?i)(already exists|duplicate|must be unique|same gid)')
+}
+
+function Add-Aria2RpcFollowedByTasks ($Pending, $States, $FollowedBy, $ParentJob) {
+    foreach ($childGid in @($FollowedBy | Where-Object { $_ })) {
+        if ($Pending.ContainsKey($childGid)) { continue }
+        if (-not $States.ContainsKey($childGid)) {
+            $States[$childGid] = @{ Completed = [int64]0; Total = [int64]0; Speed = [int64]0 }
+        }
+        $Pending[$childGid] = @{ Uri = $ParentJob.Uri; Options = $ParentJob.Options; RootGid = $ParentJob.RootGid }
+    }
+}
+
+function Invoke-Aria2RpcCleanup ($RpcUrl, $Prefix, $Pending, $States) {
+    $cleanupFailed = $false
+    $checked = @{}
+
+    while ($true) {
+        $nextGid = @($Pending.Keys | Where-Object { -not $checked.ContainsKey($_) } | Select-Object -First 1)
+        if ($nextGid.Count -eq 0) { break }
+
+        $gid = $nextGid[0]
+        $checked[$gid] = $true
+        try {
+            $status = Invoke-Aria2RpcRequest $RpcUrl 'aria2.tellStatus' (Get-Aria2RpcParams $Prefix @($gid, @('status', 'followedBy')))
+            Add-Aria2RpcFollowedByTasks -Pending $Pending -States $States -FollowedBy $status.followedBy -ParentJob $Pending[$gid]
+            if ($status.status -notin @('removed', 'complete', 'error')) {
+                $null = Invoke-Aria2RpcRequest $RpcUrl 'aria2.forceRemove' (Get-Aria2RpcParams $Prefix @($gid))
+            }
+        } catch {
+            $cleanupFailed = $true
+        }
+    }
+
+    foreach ($gid in @($Pending.Keys)) {
+        try {
+            $status = Invoke-Aria2RpcRequest $RpcUrl 'aria2.tellStatus' (Get-Aria2RpcParams $Prefix @($gid, @('status')))
+            if ($status.status -notin @('removed', 'complete', 'error')) {
+                $cleanupFailed = $true
+            }
+        } catch {
+            $cleanupFailed = $true
+        }
+    }
+
+    return -not $cleanupFailed
 }
 
 function Invoke-Aria2RpcDownloads ($RpcUrl, $Jobs) {
@@ -612,22 +700,47 @@ function Invoke-Aria2RpcDownloads ($RpcUrl, $Jobs) {
     $states = @{}
     try {
         foreach ($job in $Jobs) {
-            $params = @()
-            if ($prefix) { $params += $prefix }
-            $params += ,@($job.Uri)
-            $params += $job.Options
-            $gid = Invoke-Aria2RpcRequest $RpcUrl 'aria2.addUri' $params
-            $pending[$gid] = $job
-            $states[$gid] = @{ Completed = [int64]0; Total = [int64]0; Speed = [int64]0 }
+            $maxGidAttempts = 5
+            $submitted = $false
+
+            for ($attempt = 1; $attempt -le $maxGidAttempts -and -not $submitted; $attempt++) {
+                do {
+                    $gid = New-Aria2RpcGid
+                } while ($pending.ContainsKey($gid))
+
+                $options = @{}
+                foreach ($key in $job.Options.Keys) {
+                    $options[$key] = $job.Options[$key]
+                }
+                $options.gid = $gid
+
+                try {
+                    $result = Invoke-Aria2RpcRequest $RpcUrl 'aria2.addUri' (Get-Aria2RpcParams $prefix @(,@($job.Uri), $options))
+                    if ($result -and $result -ne $gid) {
+                        throw "aria2 returned unexpected gid '$result' for task '$gid'"
+                    }
+                    $pending[$gid] = @{ Uri = $job.Uri; Options = $job.Options; RootGid = $gid }
+                    $states[$gid] = @{ Completed = [int64]0; Total = [int64]0; Speed = [int64]0 }
+                    $submitted = $true
+                } catch {
+                    if ($attempt -lt $maxGidAttempts -and (Test-Aria2RpcGidConflict $_.Exception.Message)) {
+                        continue
+                    }
+
+                    if (-not $_.Exception.Data['RejectedByAria2']) {
+                        $pending[$gid] = @{ Uri = $job.Uri; Options = $job.Options; RootGid = $gid }
+                        $states[$gid] = @{ Completed = [int64]0; Total = [int64]0; Speed = [int64]0 }
+                    }
+                    throw
+                }
+            }
         }
 
         while ($pending.Count -gt 0) {
             foreach ($gid in @($pending.Keys)) {
-                $params = @()
-                if ($prefix) { $params += $prefix }
-                $params += $gid
-                $params += ,@('status', 'errorCode', 'errorMessage', 'completedLength', 'totalLength', 'downloadSpeed')
-                $status = Invoke-Aria2RpcRequest $RpcUrl 'aria2.tellStatus' $params
+                $status = Invoke-Aria2RpcRequest $RpcUrl 'aria2.tellStatus' (Get-Aria2RpcParams $prefix @($gid, @('status', 'errorCode', 'errorMessage', 'completedLength', 'totalLength', 'downloadSpeed', 'followedBy')))
+                $job = $pending[$gid]
+                Add-Aria2RpcFollowedByTasks -Pending $pending -States $states -FollowedBy $status.followedBy -ParentJob $job
                 switch ($status.status) {
                     'complete' {
                         $states[$gid].Completed = [int64]$status.completedLength
@@ -657,7 +770,7 @@ function Invoke-Aria2RpcDownloads ($RpcUrl, $Jobs) {
             $barWidth = 24
             $filled = [math]::Floor($percent * $barWidth / 100)
             $bar = ('#' * $filled) + ('-' * ($barWidth - $filled))
-            $activeNames = @($pending.Values | ForEach-Object { $_.Options.out })
+            $activeNames = @($pending.Values | ForEach-Object { $_.Options.out } | Select-Object -Unique)
             $current = if ($activeNames.Count -gt 0) { $activeNames -join ', ' } else { 'complete' }
             $progress = "Download: [$bar] $('{0,3}' -f $percent)% ($(filesize $completed)/$(filesize $total)) $(filesize $speed)/s $current"
             try { $consoleWidth = $Host.UI.RawUI.WindowSize.Width } catch { $consoleWidth = $progress.Length }
@@ -670,15 +783,10 @@ function Invoke-Aria2RpcDownloads ($RpcUrl, $Jobs) {
             if ($pending.Count -gt 0) { Start-Sleep -Seconds 1 }
         }
         Write-Host ''
+        return @{ CleanupConfirmed = $true }
     } catch {
-        foreach ($gid in @($pending.Keys)) {
-            try {
-                $params = @()
-                if ($prefix) { $params += $prefix }
-                $params += $gid
-                $null = Invoke-Aria2RpcRequest $RpcUrl 'aria2.forceRemove' $params
-            } catch { }
-        }
+        $cleanupConfirmed = Invoke-Aria2RpcCleanup -RpcUrl $RpcUrl -Prefix $prefix -Pending $pending -States $states
+        $_.Exception.Data['CleanupConfirmed'] = $cleanupConfirmed
         throw
     }
 }
