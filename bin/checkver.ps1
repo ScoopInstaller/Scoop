@@ -152,6 +152,14 @@ $Queue | ForEach-Object {
     #     "github": "<valid-repository-url-or-repository-api-url>"
     # }
     # ```
+    #
+    # or
+    #
+    # ```json
+    # "checkver": {
+    #     "github": "<owner>/<repo>"
+    # }
+    # ```
     if (($json.checkver -eq 'github') -or $json.checkver.github) {
         $githubUrlPattern = '^https://((www\.)?github\.com/[\w.-]+/[\w.-]+/?|api\.github\.com/repos/[\w.-]+/[\w.-]+/.+)$'
 
@@ -160,6 +168,9 @@ $Queue | ForEach-Object {
         if ($json.checkver.github) {
             $inputGithubUrl = $json.checkver.github
             $fieldUsed = 'checkver.github'
+            if ($inputGithubUrl -match '^[\w.-]+/[\w.-]+$') {
+                $inputGithubUrl = "https://github.com/$inputGithubUrl"
+            }
         }
 
         if ($inputGithubUrl -notmatch $githubUrlPattern) {

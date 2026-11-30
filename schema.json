@@ -290,8 +290,16 @@
                     "additionalProperties": false,
                     "properties": {
                         "github": {
-                            "format": "uri",
-                            "type": "string"
+                            "anyOf": [
+                                {
+                                    "format": "uri",
+                                    "type": "string"
+                                },
+                                {
+                                    "pattern": "^[\\w.-]+/[\\w.-]+$",
+                                    "type": "string"
+                                }
+                            ]
                         },
                         "re": {
                             "format": "regex",
