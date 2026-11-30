@@ -142,6 +142,22 @@ Describe 'movedir' -Tag 'Scoop', 'Windows' {
     }
 }
 
+Describe 'Get-DefenderThreatPath' -Tag 'Scoop' {
+    It 'strips the Defender resource prefix' {
+        Get-DefenderThreatPath 'file:_C:\path\app.exe' | Should -Be 'C:\path\app.exe'
+        Get-DefenderThreatPath 'containerfile:_D:\image.iso' | Should -Be 'D:\image.iso'
+    }
+
+    It 'keeps only the file on disk for paths inside an archive' {
+        Get-DefenderThreatPath 'file:_C:\path\tool.zip->\evil.exe' | Should -Be 'C:\path\tool.zip'
+        Get-DefenderThreatPath 'file:_D:\image.iso->\a\b.exe->(7zSfx)->c\d.exe' | Should -Be 'D:\image.iso'
+    }
+
+    It 'keeps a plain path unchanged' {
+        Get-DefenderThreatPath 'C:\path\app.exe' | Should -Be 'C:\path\app.exe'
+    }
+}
+
 Describe 'abort_defender_detected' -Tag 'Scoop', 'Windows' {
     BeforeAll {
         $av_base = Join-Path ([IO.Path]::GetTempPath()) 'scoop-defender-test'
@@ -223,6 +239,18 @@ Describe 'abort_defender_detected' -Tag 'Scoop', 'Windows' {
             [pscustomobject]@{
                 InitialDetectionTime = (Get-Date)
                 Resources = @("file:_$av_base\apps\cmdow\1.2\bin\cmdow.exe")
+            }
+        }
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Throw 'aborted'
+    }
+
+    It 'aborts for a detected archive inside the install directory' {
+        # Defender appends the path inside the archive to the detected file
+        # ('file:_C:\...\tool.zip->\evil.exe'): the file on disk is in the install directory
+        Mock Get-CimInstance {
+            [pscustomobject]@{
+                InitialDetectionTime = (Get-Date)
+                Resources = @("file:_$av_base\apps\cmdow\1.2\tool.zip->\evil.exe")
             }
         }
         { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Throw 'aborted'
@@ -371,14 +399,15 @@ Describe 'shim' -Tag 'Scoop', 'Windows' {
         Remove-Item "$shimdir\shim-test-av.*" -Force -ErrorAction SilentlyContinue
     }
 
-    It 'rethrows unrelated shim copy failures instead of blaming antivirus' {
+    It 'aborts with the copy error instead of blaming antivirus' {
         # dummy target file, the shim template does not exist so Copy-Item fails
         Set-Content "$working_dir\shim-test-copyfail.exe" 'dummy'
         Mock get_shim_path { "$working_dir\nonexistent-shim-template.exe" }
         Mock abort { throw 'aborted' }
 
-        { shim "$working_dir\shim-test-copyfail.exe" $false 'shim-test-copyfail' } | Should -Throw '*nonexistent-shim-template*'
-        Should -Invoke -CommandName abort -Times 0 -ParameterFilter { $msg -like '*antivirus*' }
+        { shim "$working_dir\shim-test-copyfail.exe" $false 'shim-test-copyfail' } | Should -Throw 'aborted'
+        # the copy error is reported, and the failure is not blamed on antivirus
+        Should -Invoke -CommandName abort -Times 1 -ParameterFilter { $msg -like '*nonexistent-shim-template*' -and $msg -notlike '*antivirus*' }
 
         Remove-Item "$working_dir\shim-test-copyfail.exe" -Force -ErrorAction SilentlyContinue
         Remove-Item "$shimdir\shim-test-copyfail.*" -Force -ErrorAction SilentlyContinue

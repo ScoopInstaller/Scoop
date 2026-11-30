@@ -212,6 +212,13 @@ function create_shims($manifest, $dir, $global, $arch, $app) {
     }
 }
 
+# Defender reports the detected file, optionally followed by the path inside an archive
+# ('file:_C:\path\tool.zip->\evil.exe'); only the part before the first '->' is a path
+# that exists on disk.
+function Get-DefenderThreatPath($resource) {
+    ($resource -replace '^\w+:_', '') -replace '->.*$', ''
+}
+
 # Windows Defender may detect app files as a virus or potentially unwanted software
 # during the installation and quarantine them, which previously made scoop report
 # a successful install with missing or broken files
@@ -235,13 +242,13 @@ function abort_defender_detected($app, $dir, $since, $global, $manifest, $archit
     }
 
     $detections = Get-CimInstance -Namespace 'root/microsoft/windows/defender' -ClassName 'MSFT_MpThreatDetection' -ErrorAction SilentlyContinue |
-        Where-Object { $_.InitialDetectionTime -gt $since -and ($_.Resources | Where-Object { is_in_dir $dir ($_ -replace '^\w+:_', '') }) }
-    if (!$detections) { return }
+        Where-Object { $_.InitialDetectionTime -gt $since }
 
     $files = @($detections | ForEach-Object { $_.Resources } |
-        ForEach-Object { $_ -replace '^\w+:_', '' } |
-        Where-Object { is_in_dir $dir $_ } |
+        ForEach-Object { Get-DefenderThreatPath $_ } |
+        Where-Object { $_ -and (is_in_dir $dir $_) } |
         Select-Object -Unique)
+    if (!$files) { return }
 
     # the shims we created point to the quarantined files: remove them, otherwise
     # a broken command would be left in the user's PATH

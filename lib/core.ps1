@@ -991,7 +991,8 @@ function shim($path, $global, $name, $arg) {
                 Remove-Item -LiteralPath "$shim.exe" -Force -ErrorAction SilentlyContinue
                 abort_virus_infected $name "$shim.exe" $global
             }
-            throw
+            # fail with a clean message instead of an unhandled exception
+            abort "Failed to create shim for '$name': $($_.Exception.Message)"
         }
 
         $rewrote_path = $resolved_path
