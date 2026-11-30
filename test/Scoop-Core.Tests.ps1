@@ -455,10 +455,14 @@ Describe 'rm_shim' -Tag 'Scoop', 'Windows' {
         # brackets in shim names must not be treated as wildcards, otherwise
         # 'foo[bar]' would match (and remove) the shim of another app called 'foob'
         New-Item -ItemType Directory -Force -Path $shimdir | Out-Null
-        Set-Content "$shimdir\foo[bar].shim" 'bracketed'
-        Set-Content "$shimdir\foo[bar].exe" 'bracketed'
-        Set-Content "$shimdir\foob.shim" 'another app'
-        Set-Content "$shimdir\foob.exe" 'another app'
+        # -LiteralPath: brackets in the file names are not wildcards here
+        Set-Content -LiteralPath "$shimdir\foo[bar].shim" 'bracketed'
+        Set-Content -LiteralPath "$shimdir\foo[bar].exe" 'bracketed'
+        Set-Content -LiteralPath "$shimdir\foob.shim" 'another app'
+        Set-Content -LiteralPath "$shimdir\foob.exe" 'another app'
+        # make sure the files really exist, otherwise the assertions below would pass trivially
+        Test-Path -LiteralPath "$shimdir\foo[bar].shim" | Should -BeTrue
+        Test-Path -LiteralPath "$shimdir\foo[bar].exe" | Should -BeTrue
 
         try {
             rm_shim 'foo[bar]' $shimdir
