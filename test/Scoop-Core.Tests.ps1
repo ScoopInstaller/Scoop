@@ -212,17 +212,14 @@ Describe 'abort_defender_detected' -Tag 'Scoop', 'Windows' {
     }
 
     It 'does not query the detections when the antivirus check is disabled' {
-        set_config ANTIVIRUS_CHECK $false
-        try {
-            Mock Get-CimInstance { throw 'the detections should not be queried' }
+        # mock get_config instead of calling set_config: set_config writes to the
+        # user's real config file ($env:USERPROFILE\.config\scoop\config.json)
+        Mock get_config { $false }
+        Mock Get-CimInstance { throw 'the detections should not be queried' }
 
-            { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Not -Throw
-            Should -Invoke -CommandName Get-CimInstance -Times 0
-            Should -Invoke -CommandName abort -Times 0
-        }
-        finally {
-            set_config ANTIVIRUS_CHECK $null
-        }
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Not -Throw
+        Should -Invoke -CommandName Get-CimInstance -Times 0
+        Should -Invoke -CommandName abort -Times 0
     }
 
     It 'does not abort when no detections are returned' {
@@ -452,6 +449,28 @@ Describe 'rm_shim' -Tag 'Scoop', 'Windows' {
         { Get-Command 'shim-test.ps1' -ea stop } | Should -Throw
         { Get-Command 'shim-test.cmd' -ea stop } | Should -Throw
         { shim-test } | Should -Throw
+    }
+
+    It 'removes bracketed shim names without removing similarly named shims' {
+        # brackets in shim names must not be treated as wildcards, otherwise
+        # 'foo[bar]' would match (and remove) the shim of another app called 'foob'
+        New-Item -ItemType Directory -Force -Path $shimdir | Out-Null
+        Set-Content "$shimdir\foo[bar].shim" 'bracketed'
+        Set-Content "$shimdir\foo[bar].exe" 'bracketed'
+        Set-Content "$shimdir\foob.shim" 'another app'
+        Set-Content "$shimdir\foob.exe" 'another app'
+
+        try {
+            rm_shim 'foo[bar]' $shimdir
+
+            Test-Path -LiteralPath "$shimdir\foo[bar].shim" | Should -BeFalse
+            Test-Path -LiteralPath "$shimdir\foo[bar].exe" | Should -BeFalse
+            Test-Path -LiteralPath "$shimdir\foob.shim" | Should -BeTrue
+            Test-Path -LiteralPath "$shimdir\foob.exe" | Should -BeTrue
+        }
+        finally {
+            Remove-Item -LiteralPath "$shimdir\foo[bar].shim", "$shimdir\foo[bar].exe", "$shimdir\foob.shim", "$shimdir\foob.exe" -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 

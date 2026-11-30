@@ -271,17 +271,21 @@ function rm_shim($name, $shimdir, $app) {
     '', '.shim', '.cmd', '.ps1' | ForEach-Object {
         $shimPath = "$shimdir\$name$_"
         $altShimPath = "$shimPath.$app"
-        if ($app -and (Test-Path -Path $altShimPath -PathType Leaf)) {
+        # -LiteralPath for the exact file names: shim names may contain wildcard
+        # characters (e.g. 'foo[bar]'), which must not match other shims
+        if ($app -and (Test-Path -LiteralPath $altShimPath -PathType Leaf)) {
             Write-Output "Removing shim '$name$_.$app'."
-            Remove-Item $altShimPath
-        } elseif (Test-Path -Path $shimPath -PathType Leaf) {
+            Remove-Item -LiteralPath $altShimPath
+        } elseif (Test-Path -LiteralPath $shimPath -PathType Leaf) {
             Write-Output "Removing shim '$name$_'."
-            Remove-Item $shimPath
-            $oldShims = Get-Item -Path "$shimPath.*" -Exclude '*.shim', '*.cmd', '*.ps1'
+            Remove-Item -LiteralPath $shimPath
+            # versioned shims ('name.exe.1') are matched by a wildcard, so escape the
+            # name first to keep wildcard characters in it literal
+            $oldShims = Get-Item -Path "$([WildcardPattern]::Escape($shimPath)).*" -Exclude '*.shim', '*.cmd', '*.ps1'
             if ($null -eq $oldShims) {
                 if ($_ -eq '.shim') {
                     Write-Output "Removing shim '$name.exe'."
-                    Remove-Item -Path "$shimdir\$name.exe"
+                    Remove-Item -LiteralPath "$shimdir\$name.exe"
                 }
             } else {
                 (@($oldShims) | Sort-Object -Property LastWriteTimeUtc)[-1] | Rename-Item -NewName { $_.Name -replace '\.[^.]*$', '' }
