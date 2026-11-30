@@ -142,6 +142,209 @@ Describe 'movedir' -Tag 'Scoop', 'Windows' {
     }
 }
 
+Describe 'Get-DefenderThreatPath' -Tag 'Scoop' {
+    It 'strips the Defender resource prefix' {
+        Get-DefenderThreatPath 'file:_C:\path\app.exe' | Should -Be 'C:\path\app.exe'
+        Get-DefenderThreatPath 'containerfile:_D:\image.iso' | Should -Be 'D:\image.iso'
+    }
+
+    It 'keeps only the file on disk for paths inside an archive' {
+        Get-DefenderThreatPath 'file:_C:\path\tool.zip->\evil.exe' | Should -Be 'C:\path\tool.zip'
+        Get-DefenderThreatPath 'file:_D:\image.iso->\a\b.exe->(7zSfx)->c\d.exe' | Should -Be 'D:\image.iso'
+    }
+
+    It 'keeps a plain path unchanged' {
+        Get-DefenderThreatPath 'C:\path\app.exe' | Should -Be 'C:\path\app.exe'
+    }
+}
+
+Describe 'abort_defender_detected' -Tag 'Scoop', 'Windows' {
+    BeforeAll {
+        $av_base = Join-Path ([IO.Path]::GetTempPath()) 'scoop-defender-test'
+        $av_manifest = @{ bin = 'bin\cmdow.exe' }
+        Mock Get-Service { [pscustomobject]@{ Status = [System.ServiceProcess.ServiceControllerStatus]::Running } } -ParameterFilter { $Name -eq 'WinDefend' }
+        Mock abort { throw 'aborted' }
+    }
+
+    It 'does not abort for a detection in a sibling version directory' {
+        # sibling version directory (1.2 vs 1.2.1) must not trigger a false positive
+        Mock Get-CimInstance {
+            [pscustomobject]@{
+                InitialDetectionTime = (Get-Date)
+                Resources = @("file:_$av_base\apps\cmdow\1.2.1\bin\cmdow.exe")
+            }
+        }
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Not -Throw
+        Should -Invoke -CommandName abort -Times 0
+    }
+
+    It 'does not abort for a detection older than the install start' {
+        Mock Get-CimInstance {
+            [pscustomobject]@{
+                InitialDetectionTime = (Get-Date).AddHours(-1)
+                Resources = @("file:_$av_base\apps\cmdow\1.2\bin\cmdow.exe")
+            }
+        }
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Not -Throw
+        Should -Invoke -CommandName abort -Times 0
+    }
+
+    It 'does not abort for a detection in another app directory' {
+        # several apps can be installed in one run: a detection in another app's
+        # directory must not abort the installation of this app
+        Mock Get-CimInstance {
+            [pscustomobject]@{
+                InitialDetectionTime = (Get-Date)
+                Resources = @("file:_$av_base\apps\otherapp\1.0\bin\otherapp.exe")
+            }
+        }
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Not -Throw
+        Should -Invoke -CommandName abort -Times 0
+    }
+
+    It 'does not query the detections when Windows Defender is not running' {
+        Mock Get-Service { [pscustomobject]@{ Status = [System.ServiceProcess.ServiceControllerStatus]::Stopped } } -ParameterFilter { $Name -eq 'WinDefend' }
+        Mock Get-CimInstance { throw 'the detections should not be queried' }
+
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Not -Throw
+        Should -Invoke -CommandName Get-CimInstance -Times 0
+        Should -Invoke -CommandName abort -Times 0
+    }
+
+    It 'does not query the detections when the antivirus check is disabled' {
+        # mock get_config instead of calling set_config: set_config writes to the
+        # user's real config file ($env:USERPROFILE\.config\scoop\config.json)
+        Mock get_config { $false }
+        Mock Get-CimInstance { throw 'the detections should not be queried' }
+
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Not -Throw
+        Should -Invoke -CommandName Get-CimInstance -Times 0
+        Should -Invoke -CommandName abort -Times 0
+    }
+
+    It 'does not abort when no detections are returned' {
+        # e.g. the Defender namespace is not accessible (no admin rights) or Defender
+        # is disabled: the install must not fail in that case
+        Mock Get-CimInstance { }
+
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Not -Throw
+        Should -Invoke -CommandName abort -Times 0
+    }
+
+    It 'aborts for a detection inside the install directory' {
+        Mock Get-CimInstance {
+            [pscustomobject]@{
+                InitialDetectionTime = (Get-Date)
+                Resources = @("file:_$av_base\apps\cmdow\1.2\bin\cmdow.exe")
+            }
+        }
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Throw 'aborted'
+    }
+
+    It 'aborts for a detected archive inside the install directory' {
+        # Defender appends the path inside the archive to the detected file
+        # ('file:_C:\...\tool.zip->\evil.exe'): the file on disk is in the install directory
+        Mock Get-CimInstance {
+            [pscustomobject]@{
+                InitialDetectionTime = (Get-Date)
+                Resources = @("file:_$av_base\apps\cmdow\1.2\tool.zip->\evil.exe")
+            }
+        }
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Throw 'aborted'
+    }
+
+    It 'mentions the global directory in the exclusion hint for global installs' {
+        Mock Get-CimInstance {
+            [pscustomobject]@{
+                InitialDetectionTime = (Get-Date)
+                Resources = @("file:_$av_base\apps\cmdow\1.2\bin\cmdow.exe")
+            }
+        }
+        Mock basedir { 'C:\ProgramData\scoop' }
+
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $true } | Should -Throw 'aborted'
+        Should -Invoke -CommandName abort -Times 1 -ParameterFilter { $msg -like '*C:\ProgramData\scoop*' }
+    }
+
+    It 'removes the shims before aborting, they would point to the quarantined files' {
+        Mock Get-CimInstance {
+            [pscustomobject]@{
+                InitialDetectionTime = (Get-Date)
+                Resources = @("file:_$av_base\apps\cmdow\1.2\bin\cmdow.exe")
+            }
+        }
+        Mock rm_shims { }
+
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false $av_manifest '64bit' } | Should -Throw 'aborted'
+        Should -Invoke -CommandName rm_shims -Times 1 -ParameterFilter { $app -eq 'cmdow' }
+    }
+
+    It 'does not remove the shims when no manifest is given' {
+        Mock Get-CimInstance {
+            [pscustomobject]@{
+                InitialDetectionTime = (Get-Date)
+                Resources = @("file:_$av_base\apps\cmdow\1.2\bin\cmdow.exe")
+            }
+        }
+        Mock rm_shims { }
+
+        { abort_defender_detected 'cmdow' "$av_base\apps\cmdow\1.2" (Get-Date).AddMinutes(-5) $false } | Should -Throw 'aborted'
+        Should -Invoke -CommandName rm_shims -Times 0
+    }
+}
+
+Describe 'abort_extraction_failed' -Tag 'Scoop', 'Windows' {
+    BeforeAll {
+        $errorRecord = $null
+        try {
+            throw 'Failed to extract files from C:\cache\corrupt.zip.'
+        } catch {
+            $errorRecord = $_
+        }
+        Mock abort { throw 'aborted' }
+    }
+
+    It 'fails the install with the original extraction error when no antivirus detection was found' {
+        Mock abort_defender_detected { }
+
+        { abort_extraction_failed 'cmdow' 'C:\apps\cmdow\1.0' (Get-Date).AddMinutes(-5) $false $errorRecord } | Should -Throw 'aborted'
+        Should -Invoke -CommandName abort_defender_detected -Times 1
+        Should -Invoke -CommandName abort -Times 1 -ParameterFilter { $msg -like 'Failed to extract files*' }
+    }
+
+    It 'lets the antivirus abort take precedence over the extraction error' {
+        Mock abort_defender_detected { throw 'av-abort' }
+
+        { abort_extraction_failed 'cmdow' 'C:\apps\cmdow\1.0' (Get-Date).AddMinutes(-5) $false $errorRecord } | Should -Throw 'av-abort'
+        Should -Invoke -CommandName abort -Times 0
+    }
+}
+
+Describe 'Test-VirusBlockedError' -Tag 'Scoop' {
+    It 'detects ERROR_VIRUS_INFECTED (0x800700E1) on the exception itself' {
+        $exception = [System.IO.IOException]::new('blocked')
+        $exception.HResult = 0x800700E1
+        Test-VirusBlockedError $exception | Should -BeTrue
+    }
+
+    It 'detects ERROR_VIRUS_INFECTED on an inner exception' {
+        $inner = [System.IO.IOException]::new('blocked')
+        $inner.HResult = 0x800700E1
+        $exception = [System.InvalidOperationException]::new('outer', $inner)
+        Test-VirusBlockedError $exception | Should -BeTrue
+    }
+
+    It 'returns false for unrelated errors' {
+        $exception = [System.IO.IOException]::new('sharing violation')
+        $exception.HResult = 0x80070020
+        Test-VirusBlockedError $exception | Should -BeFalse
+    }
+
+    It 'returns false for null' {
+        Test-VirusBlockedError $null | Should -BeFalse
+    }
+}
+
 Describe 'shim' -Tag 'Scoop', 'Windows' {
     BeforeAll {
         $working_dir = setup_working 'shim'
@@ -171,6 +374,60 @@ Describe 'shim' -Tag 'Scoop', 'Windows' {
         shim-test | Should -Be 'Hello, world!'
     }
 
+    It 'aborts when the shim exe is quarantined by antivirus' {
+        # dummy file, the content is never parsed as a PE because Get-PEMachine is mocked
+        Set-Content "$working_dir\shim-test-av.exe" 'dummy'
+        # don't rely on a real scoop installation for the shim template
+        Mock get_shim_path { "$env:SystemRoot\System32\where.exe" }
+        # simulate antivirus software quarantining the shim right after it is written
+        Mock Get-PEMachine {
+            Remove-Item $filePath -Force -ErrorAction SilentlyContinue
+            return 0
+        }
+        Mock abort { throw 'aborted' }
+
+        { shim "$working_dir\shim-test-av.exe" $false 'shim-test-av' } | Should -Throw 'aborted'
+        Should -Invoke -CommandName abort -Times 1 -ParameterFilter { $msg -like '*antivirus*' }
+        # the broken shim files must be removed, they would be left in the user's PATH
+        Test-Path "$shimdir\shim-test-av.exe" | Should -BeFalse
+        Test-Path "$shimdir\shim-test-av.shim" | Should -BeFalse
+
+        Remove-Item "$working_dir\shim-test-av.exe" -Force -ErrorAction SilentlyContinue
+        Remove-Item "$shimdir\shim-test-av.*" -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'aborts with the copy error instead of blaming antivirus' {
+        # dummy target file, the shim template does not exist so Copy-Item fails
+        Set-Content "$working_dir\shim-test-copyfail.exe" 'dummy'
+        Mock get_shim_path { "$working_dir\nonexistent-shim-template.exe" }
+        Mock abort { throw 'aborted' }
+
+        { shim "$working_dir\shim-test-copyfail.exe" $false 'shim-test-copyfail' } | Should -Throw 'aborted'
+        # the copy error is reported, and the failure is not blamed on antivirus
+        Should -Invoke -CommandName abort -Times 1 -ParameterFilter { $msg -like '*nonexistent-shim-template*' -and $msg -notlike '*antivirus*' }
+
+        Remove-Item "$working_dir\shim-test-copyfail.exe" -Force -ErrorAction SilentlyContinue
+        Remove-Item "$shimdir\shim-test-copyfail.*" -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'handles brackets in shim name without false antivirus abort' {
+        # brackets in shim names must not be treated as wildcards by the Get-Item check
+        Set-Content "$working_dir\shim-test-bracket.exe" 'dummy'
+        Mock get_shim_path { "$working_dir\shim-test-bracket.exe" }
+        Mock abort { throw 'aborted' }
+
+        try {
+            { shim "$working_dir\shim-test-bracket.exe" $false 'shim-test[foo]' } | Should -Not -Throw
+            Should -Invoke -CommandName abort -Times 0 -ParameterFilter { $msg -like '*antivirus*' }
+        }
+        finally {
+            # use -LiteralPath so [foo] is treated literally, not as a wildcard
+            Remove-Item -LiteralPath "$working_dir\shim-test-bracket.exe" -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath "$shimdir\shim-test[foo].exe" -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath "$shimdir\shim-test[foo].shim" -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     AfterEach {
         rm_shim 'shim-test' $shimdir
     }
@@ -192,6 +449,32 @@ Describe 'rm_shim' -Tag 'Scoop', 'Windows' {
         { Get-Command 'shim-test.ps1' -ea stop } | Should -Throw
         { Get-Command 'shim-test.cmd' -ea stop } | Should -Throw
         { shim-test } | Should -Throw
+    }
+
+    It 'removes bracketed shim names without removing similarly named shims' {
+        # brackets in shim names must not be treated as wildcards, otherwise
+        # 'foo[bar]' would match (and remove) the shim of another app called 'foob'
+        New-Item -ItemType Directory -Force -Path $shimdir | Out-Null
+        # -LiteralPath: brackets in the file names are not wildcards here
+        Set-Content -LiteralPath "$shimdir\foo[bar].shim" 'bracketed'
+        Set-Content -LiteralPath "$shimdir\foo[bar].exe" 'bracketed'
+        Set-Content -LiteralPath "$shimdir\foob.shim" 'another app'
+        Set-Content -LiteralPath "$shimdir\foob.exe" 'another app'
+        # make sure the files really exist, otherwise the assertions below would pass trivially
+        Test-Path -LiteralPath "$shimdir\foo[bar].shim" | Should -BeTrue
+        Test-Path -LiteralPath "$shimdir\foo[bar].exe" | Should -BeTrue
+
+        try {
+            rm_shim 'foo[bar]' $shimdir
+
+            Test-Path -LiteralPath "$shimdir\foo[bar].shim" | Should -BeFalse
+            Test-Path -LiteralPath "$shimdir\foo[bar].exe" | Should -BeFalse
+            Test-Path -LiteralPath "$shimdir\foob.shim" | Should -BeTrue
+            Test-Path -LiteralPath "$shimdir\foob.exe" | Should -BeTrue
+        }
+        finally {
+            Remove-Item -LiteralPath "$shimdir\foo[bar].shim", "$shimdir\foo[bar].exe", "$shimdir\foob.shim", "$shimdir\foob.exe" -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
