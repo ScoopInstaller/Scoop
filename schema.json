@@ -301,6 +301,10 @@
                                 }
                             ]
                         },
+                        "prerelease": {
+                            "description": "Check the newest release including prereleases",
+                            "type": "boolean"
+                        },
                         "re": {
                             "format": "regex",
                             "type": "string",

@@ -127,6 +127,8 @@ $Queue | ForEach-Object {
     $jsonpath = ''
     $xpath = ''
     $replace = ''
+    $prerelease = $false
+    $repoApi = ''
 
     if ($json.checkver.url) {
         $url = $json.checkver.url
@@ -160,6 +162,9 @@ $Queue | ForEach-Object {
     #     "github": "<owner>/<repo>"
     # }
     # ```
+    #
+    # 'prerelease': true takes the newest release marked as prerelease. A channel tag such as 'nightly'
+    # names a build stream rather than a version, so that release is dated and pinned to its commit.
     if (($json.checkver -eq 'github') -or $json.checkver.github) {
         $githubUrlPattern = '^https://((www\.)?github\.com/[\w.-]+/[\w.-]+/?|api\.github\.com/repos/[\w.-]+/[\w.-]+/.+)$'
 
@@ -178,9 +183,19 @@ $Queue | ForEach-Object {
             return
         }
 
+        $prerelease = $json.checkver.prerelease -and $json.checkver.prerelease -eq 'true'
+        $repoApi = if ($inputGithubUrl -match '^(https://api\.github\.com/repos/[\w.-]+/[\w.-]+)') {
+            $Matches[1]
+        } else {
+            $inputGithubUrl -replace '^https://(?:www\.)?github\.com/', 'https://api.github.com/repos/'
+        }
+
         $url = $inputGithubUrl.TrimEnd('/')
-        if ($url -notlike 'https://api.github.com*') {
-            $url = $url + '/releases/latest'
+        if ($prerelease) {
+            # the release date and commit a dated version needs come only from the API payload
+            $url = if ($url -like 'https://api.github.com*') { $url -replace '/releases/latest$', '/releases' } else { "$repoApi/releases" }
+        } elseif ($url -notlike 'https://api.github.com*') {
+            $url = "$url/releases/latest"
         }
 
         if ($GitHubToken) {
@@ -188,17 +203,20 @@ $Queue | ForEach-Object {
             $wc.Headers.Add('Authorization', "token $GitHubToken")
         }
 
+        # a prerelease tag carries letters ('1.2.3-beta1', '1.24.3b'), a stable one only digits
+        $versionPattern = if ($prerelease) { '\d[\w.-]*' } else { '[\d.-]+' }
+
         if ($url -like 'https://api.github.com*') {
             # Default jsonpath/regex in GitHub API mode
-            if (-not $json.checkver.script) {
+            if (-not $jsonpath -and -not $json.checkver.script -and -not $prerelease) {
                 $jsonpath = '$.tag_name'
             }
             if (-not $regex) {
-                $regex = '(?:v|V)?([\d.-]+)'
+                $regex = "(?:v|V)?($versionPattern)"
             }
         } elseif (-not $regex) {
             # Default regex in GitHub HTML mode
-            $regex = '/releases/tag/(?:v|V)?([\d.-]+)'
+            $regex = "/releases/tag/(?:v|V)?($versionPattern)"
         }
     }
 
@@ -259,15 +277,17 @@ $Queue | ForEach-Object {
     $url = substitute $url $substitutions
 
     $state = New-Object psobject @{
-        app      = $name
-        file     = $file
-        url      = $url
-        regex    = $regex
-        json     = $json
-        jsonpath = $jsonpath
-        xpath    = $xpath
-        reverse  = $reverse
-        replace  = $replace
+        app        = $name
+        file       = $file
+        url        = $url
+        regex      = $regex
+        json       = $json
+        jsonpath   = $jsonpath
+        xpath      = $xpath
+        prerelease = $prerelease
+        repoApi    = $repoApi
+        reverse    = $reverse
+        replace    = $replace
     }
 
     get_config PRIVATE_HOSTS | Where-Object { $_ -ne $null -and $url -match $_.match } | ForEach-Object {
@@ -341,6 +361,24 @@ while ($in_progress -gt 0) {
         if ($null -eq $page) {
             next "couldn't retrieve content from $source"
             continue
+        }
+
+        if ($state.prerelease -and -not $script -and -not $jsonpath) {
+            # -ForEach over the parsed list: PowerShell 5.1 hands an array back as one item
+            $release = $page | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.prerelease } | Select-Object -First 1
+            if (!$release) {
+                next "no release is marked prerelease at $url"
+                continue
+            }
+            $page = [string]$release.tag_name
+            if ($page -notmatch '^[vV]?\d') {
+                $commit = [string]$release.target_commitish
+                if ($commit -notmatch '^[0-9a-fA-F]{7,40}$') {
+                    $commit = (Get-GitHubApiContent "$($state.repoApi)/commits/$commit" | ConvertFrom-Json).sha
+                }
+                $date = ($release.updated_at -as [datetime]).ToUniversalTime().ToString('yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture)
+                $page = if ($commit -match '^[0-9a-fA-F]{7,40}$') { "$date-$($commit.Substring(0, 7).ToLowerInvariant())" } else { $date }
+            }
         }
 
         if ($jsonpath) {
