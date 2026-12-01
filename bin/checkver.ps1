@@ -155,16 +155,8 @@ $Queue | ForEach-Object {
     # }
     # ```
     #
-    # or
-    #
-    # ```json
-    # "checkver": {
-    #     "github": "<owner>/<repo>"
-    # }
-    # ```
-    #
-    # 'prerelease': true takes the newest release marked as prerelease. A channel tag such as 'nightly'
-    # names a build stream rather than a version, so that release is dated and pinned to its commit.
+    # 'github' also takes "<owner>/<repo>". 'prerelease': true reads the newest release marked as
+    # prerelease, dating a channel tag such as 'nightly' and pinning it to its commit.
     if (($json.checkver -eq 'github') -or $json.checkver.github) {
         $githubUrlPattern = '^https://((www\.)?github\.com/[\w.-]+/[\w.-]+/?|api\.github\.com/repos/[\w.-]+/[\w.-]+/.+)$'
 
@@ -184,13 +176,9 @@ $Queue | ForEach-Object {
         }
 
         $prerelease = $json.checkver.prerelease -and $json.checkver.prerelease -eq 'true'
-        $repoApi = if ($inputGithubUrl -match '^(https://api\.github\.com/repos/[\w.-]+/[\w.-]+)') {
-            $Matches[1]
-        } else {
-            $inputGithubUrl -replace '^https://(?:www\.)?github\.com/', 'https://api.github.com/repos/'
-        }
 
         $url = $inputGithubUrl.TrimEnd('/')
+        $repoApi = ($url -replace '^https://(?:www\.)?github\.com/', 'https://api.github.com/repos/') -replace '/(releases|tags)(/.*)?$', ''
         if ($prerelease) {
             # the release date and commit a dated version needs come only from the API payload
             $url = if ($url -like 'https://api.github.com*') { $url -replace '/releases/latest$', '/releases' } else { "$repoApi/releases" }
@@ -390,7 +378,7 @@ while ($in_progress -gt 0) {
                         $commit = (Get-GitHubApiContent "$($state.repoApi)/commits/$([Uri]::EscapeDataString([string]$release.tag_name))" | ConvertFrom-Json).sha
                     }
                     $date = ($release.updated_at -as [datetime]).ToUniversalTime().ToString('yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture)
-                    $page = if ($commit -match '^[0-9a-fA-F]{7,40}$') { "$date-$($commit.Substring(0, 7).ToLowerInvariant())" } else { $date }
+                    $page = if ($commit.Length -ge 7) { "$date-$($commit.Substring(0, 7).ToLowerInvariant())" } else { $date }
                 }
             } catch {
                 next "couldn't read the prereleases at $url`: $($_.Exception.Message)"
