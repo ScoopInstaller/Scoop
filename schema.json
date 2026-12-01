@@ -302,7 +302,7 @@
                             ]
                         },
                         "prerelease": {
-                            "description": "Check the newest release including prereleases",
+                            "description": "Check the newest release marked as prerelease",
                             "type": "boolean"
                         },
                         "re": {

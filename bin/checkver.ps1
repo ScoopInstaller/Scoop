@@ -193,7 +193,7 @@ $Queue | ForEach-Object {
         $url = $inputGithubUrl.TrimEnd('/')
         if ($prerelease) {
             # the release date and commit a dated version needs come only from the API payload
-            $url = if ($url -like 'https://api.github.com*') { $url -replace '/releases/latest$', '/releases' } else { "$repoApi/releases" }
+            $url = if ($url -like 'https://api.github.com*') { $url -replace '/releases/latest$', '/releases' } else { "$repoApi/releases?per_page=100" }
         } elseif ($url -notlike 'https://api.github.com*') {
             $url = "$url/releases/latest"
         }
@@ -204,7 +204,7 @@ $Queue | ForEach-Object {
         }
 
         # a prerelease tag carries letters ('1.2.3-beta1', '1.24.3b'), a stable one only digits
-        $versionPattern = if ($prerelease) { '\d[\w.-]*' } else { '[\d.-]+' }
+        $versionPattern = if ($prerelease) { '\d[\w.+-]*' } else { '[\d.-]+' }
 
         if ($url -like 'https://api.github.com*') {
             # Default jsonpath/regex in GitHub API mode
@@ -364,20 +364,26 @@ while ($in_progress -gt 0) {
         }
 
         if ($state.prerelease -and -not $script -and -not $jsonpath) {
-            # -ForEach over the parsed list: PowerShell 5.1 hands an array back as one item
-            $release = $page | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.prerelease } | Select-Object -First 1
-            if (!$release) {
-                next "no release is marked prerelease at $url"
-                continue
-            }
-            $page = [string]$release.tag_name
-            if ($page -notmatch '^[vV]?\d') {
-                $commit = [string]$release.target_commitish
-                if ($commit -notmatch '^[0-9a-fA-F]{7,40}$') {
-                    $commit = (Get-GitHubApiContent "$($state.repoApi)/commits/$commit" | ConvertFrom-Json).sha
+            try {
+                # -ForEach over the parsed list: PowerShell 5.1 hands an array back as one item
+                $release = $page | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.prerelease } | Select-Object -First 1
+                if (!$release) {
+                    next "no release is marked prerelease at $url"
+                    continue
                 }
-                $date = ($release.updated_at -as [datetime]).ToUniversalTime().ToString('yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture)
-                $page = if ($commit -match '^[0-9a-fA-F]{7,40}$') { "$date-$($commit.Substring(0, 7).ToLowerInvariant())" } else { $date }
+                $page = [string]$release.tag_name
+                if ($page -notmatch '^[vV]?\d') {
+                    $commit = [string]$release.target_commitish
+                    if ($commit -notmatch '^[0-9a-fA-F]{7,40}$') {
+                        # the tag names the built commit; a branch name would follow later commits
+                        $commit = (Get-GitHubApiContent "$($state.repoApi)/commits/$([Uri]::EscapeDataString([string]$release.tag_name))" | ConvertFrom-Json).sha
+                    }
+                    $date = ($release.updated_at -as [datetime]).ToUniversalTime().ToString('yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture)
+                    $page = if ($commit -match '^[0-9a-fA-F]{7,40}$') { "$date-$($commit.Substring(0, 7).ToLowerInvariant())" } else { $date }
+                }
+            } catch {
+                next "couldn't read the prereleases at $url`: $($_.Exception.Message)"
+                continue
             }
         }
 
