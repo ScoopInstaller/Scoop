@@ -367,10 +367,14 @@ while ($in_progress -gt 0) {
             try {
                 # -ForEach over the parsed list: PowerShell 5.1 hands an array back as one item
                 $release = $page | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.prerelease } | Select-Object -First 1
-                $listUrl = $state.url -replace '\?.*$', ''
-                # a channel release can sit past the first page, so walk the rest until one shows up
-                for ($pageNo = 2; $listUrl -match '/releases$' -and !$release; $pageNo++) {
-                    $batch = @(Get-GitHubApiContent "$listUrl`?page=$pageNo" | ConvertFrom-Json | ForEach-Object { $_ })
+                # a channel release can sit past the first page, so keep the caller's page size and walk on
+                $base = $state.url -replace '\?.*$', ''
+                $query = if ($state.url -match '\?(?<query>.*)$') { $Matches.query } else { '' }
+                $params = @($query -split '&' | Where-Object { $_ -and $_ -notmatch '^page=' })
+                $nextPage = if ($query -match '(?:^|&)page=(?<page>\d+)') { [int]$Matches.page + 1 } else { 2 }
+                for ($pageNo = $nextPage; $base -match '/releases$' -and !$release; $pageNo++) {
+                    $pageQuery = (@($params) + "page=$pageNo") -join '&'
+                    $batch = @(Get-GitHubApiContent "$base`?$pageQuery" | ConvertFrom-Json | ForEach-Object { $_ })
                     if (!$batch) { break }
                     $release = $batch | Where-Object { $_.prerelease } | Select-Object -First 1
                 }
