@@ -412,6 +412,12 @@ Describe 'Update-ShimInstance' -Tag 'Scoop', 'Windows' {
         Update-ShimInstance -Instance 'shim-test' -Global $false 6>$null
 
         Should-Invoke -CommandName warn -Times 2 -ParameterFilter { $msg -like "*'stale-app'*reset*" }
+
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand') } }
+        [IO.File]::WriteAllText("$shimdir\shim-test.shim", "path = `"$working_dir\stale-app\stale-app.exe`"`r`nenv?:SCOOP_DP0 = %~dp0data`r`n")
+        Update-ShimInstance -Instance 'shim-test' -Global $false 6>$null
+
+        Should-Invoke -CommandName warn -Times 1 -ParameterFilter { $msg -like "*'%~dp0'*'stale-app'*" -and $msg -like "*'dp0'*`$dir*" -and $msg -notlike '*reset*' }
     }
 
     It 'reports bare env lines when the new body lacks env support' {

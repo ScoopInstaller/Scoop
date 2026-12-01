@@ -215,6 +215,18 @@ Describe 'link_app' -Tag 'Scoop' {
         Mock persist_permission {}
     }
 
+    It 'warns when a shortcut bypasses a shim that resolves dp0' {
+        Mock warn {}
+        $manifest = [PSCustomObject]@{
+            shortcuts = @(, @('app.exe', 'App'))
+            env_set = [PSCustomObject]@{ 'APP_HOME' = '%~dp0config' }
+        }
+
+        link_app $manifest $current $version '/fake/persist' $false '64bit'
+
+        Should-Invoke warn -Times 1 -ParameterFilter { $msg -like "*shortcut*%~dp0*`$dir*" }
+    }
+
     It 'should link through current and persist the version' {
         Mock env_set { [PSCustomObject]@{ APP_SETTING = [PSCustomObject]@{ Value = 'x'; SessionValue = 'x' } } }
         $linkInfo = [PSCustomObject]@{ env_installed = [PSCustomObject]@{} }
@@ -963,6 +975,20 @@ Describe 'env_set' -Tag 'Scoop', 'Windows' {
         } finally {
             Remove-Item 'env:\SCOOP_ROOT','env:\APP_HOME' -ErrorAction SilentlyContinue
         }
+    }
+
+    It 'rejects a shim value that depends on another shim-only dp0 value' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        Mock abort { throw $msg }
+        $manifest = @{
+            bin     = @('env-host.exe')
+            env_set = [pscustomobject][ordered]@{
+                'env!:SCOOP_DP0A' = '%~dp0data'
+                'env!:SCOOP_DP0B' = '%SCOOP_DP0A%\more'
+            }
+        }
+
+        { Get-ShimEnvSplit $manifest '64bit' $TestDrive $TestDrive } | Should-Throw '*cannot reference a shim-only*'
     }
 
     It 'keeps values changed by shim parsing in the environment' {

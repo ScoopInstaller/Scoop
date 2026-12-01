@@ -358,6 +358,13 @@ function unlink_current($versiondir) {
 # The caller links 'current' first, so $dir is the linked directory.
 function link_app($manifest, $dir, $original_dir, $persist_dir, $global, $architecture, $result = $null) {
     $version = Split-Path $original_dir -Leaf
+    $env_set = arch_specific 'env_set' $manifest $architecture
+    if ($env_set -and (arch_specific 'shortcuts' $manifest $architecture)) {
+        $dp0 = $env_set | Get-Member -MemberType NoteProperty | Where-Object { $env_set.$($_.Name) -match '%~dp0' }
+        if ($dp0) {
+            warn "Start-menu shortcuts launch the executable directly and do not receive shim-only '%~dp0' environment values; use '`$dir' for a value needed by shortcuts."
+        }
+    }
     $env_installed = env_set $manifest $dir $persist_dir $global $architecture $version $result
     if ($result) { $result.env_installed = $env_installed }
     New-ShimFromManifest $manifest $dir $global $architecture $persist_dir $version
