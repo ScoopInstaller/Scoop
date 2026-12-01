@@ -30,12 +30,10 @@ function shortcut_folder($global) {
 
 function startmenu_shortcut([System.IO.FileInfo] $target, $shortcutName, $arguments, [System.IO.FileInfo]$icon, $global) {
     if (!$target.Exists) {
-        Write-Host -f DarkRed "Creating shortcut for $shortcutName ($(fname $target)) failed: Couldn't find $target"
-        return
+        abort "Can't create shortcut for '$shortcutName': couldn't find '$target'."
     }
     if ($icon -and !$icon.Exists) {
-        Write-Host -f DarkRed "Creating shortcut for $shortcutName ($(fname $target)) failed: Couldn't find icon $icon"
-        return
+        abort "Can't create shortcut for '$shortcutName': couldn't find icon '$icon'."
     }
 
     $scoop_startmenu_folder = shortcut_folder $global
@@ -64,9 +62,9 @@ function rm_startmenu_shortcuts($manifest, $global, $arch) {
     $shortcuts | Where-Object { $_ -ne $null } | ForEach-Object {
         $name = $_.item(1)
         $shortcut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath("$(shortcut_folder $global)\$name.lnk")
-        Write-Host "Removing shortcut $(friendly_path $shortcut)"
-        if (Test-Path -Path $shortcut) {
-            Remove-Item $shortcut
+        if (Test-Path -LiteralPath $shortcut -PathType Leaf) {
+            Write-Host "Removing shortcut $(friendly_path $shortcut)"
+            Remove-Item -LiteralPath $shortcut
         }
     }
 }
