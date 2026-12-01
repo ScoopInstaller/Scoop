@@ -178,7 +178,9 @@ $Queue | ForEach-Object {
         $prerelease = $json.checkver.prerelease -and $json.checkver.prerelease -eq 'true'
 
         $url = $inputGithubUrl.TrimEnd('/')
-        $repoApi = ($url -replace '^https://(?:www\.)?github\.com/', 'https://api.github.com/repos/') -replace '/(releases|tags)(/.*)?$', ''
+        $apiUrl = $url -replace '^https://(?:www\.)?github\.com/', 'https://api.github.com/repos/'
+        # keep only the owner/repo pair: a suffix strip would break on a query or on a repository named 'releases'
+        $repoApi = if ($apiUrl -match '^(https://api\.github\.com/repos/[\w.-]+/[\w.-]+)') { $Matches[1] } else { $apiUrl }
         if ($prerelease) {
             # the release date and commit a dated version needs come only from the API payload
             $url = if ($url -like 'https://api.github.com*') { $url -replace '/releases/latest$', '/releases' } else { "$repoApi/releases" }
