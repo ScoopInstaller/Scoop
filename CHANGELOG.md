@@ -8,6 +8,7 @@
 - **scoop-status:** Show changelog link for outdated apps ([#2067](https://github.com/ScoopInstaller/Scoop/issues/2067))
 - **scoop-info:** Show changelog URL of the app ([#2067](https://github.com/ScoopInstaller/Scoop/issues/2067))
 - **shim:** Rework the shim system around architecture-native bodies ([#6783](https://github.com/ScoopInstaller/Scoop/issues/6783), [#6799](https://github.com/ScoopInstaller/Scoop/issues/6799))
+- **checkver:** Accept `<owner>/<repo>` and read prereleases ([#6859](https://github.com/ScoopInstaller/Scoop/issues/6859))
 - **download:** Try gh auth token for a github token ([#6725](https://github.com/ScoopInstaller/Scoop/issues/6725))
 - **manifest:** Resolve renamed apps through a bucket migration map ([#6847](https://github.com/ScoopInstaller/Scoop/issues/6847))
 - **shim:** Rework the shim system around architecture-native bodies ([#6783](https://github.com/ScoopInstaller/Scoop/issues/6783), [#6799](https://github.com/ScoopInstaller/Scoop/issues/6799), [#6824](https://github.com/ScoopInstaller/Scoop/issues/6824))
