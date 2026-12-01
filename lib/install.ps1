@@ -61,7 +61,7 @@ function prepare_app($app, $architecture, $global, $manifest, $bucket, $version,
     return [PSCustomObject]@{ dir = $dir; fname = $download }
 }
 
-function install_app($app, $architecture, $global, $suggested, $failed, $use_cache = $true, $check_hash = $true) {
+function install_app($app, $architecture, $global, $suggested, $failed, $use_cache = $true, $check_hash = $true, [Switch]$Updating) {
     $app, $manifest, $bucket, $url = Get-Manifest $app
     $app_key = app_key $app $global
 
@@ -96,7 +96,7 @@ function install_app($app, $architecture, $global, $suggested, $failed, $use_cac
     if (report_failed_deps $manifest $app $app_key $failed) { return }
 
     # the update flow lives in 'lib/update.ps1' as well as in 'scoop-update.ps1'
-    if ((get_config SHOW_MANIFEST $false) -and ($MyInvocation.ScriptName -notlike '*update.ps1')) {
+    if (!$Updating -and (get_config SHOW_MANIFEST $false) -and ($MyInvocation.ScriptName -notlike '*update.ps1')) {
         Write-Host "Manifest: $app.json"
         $style = get_config CAT_STYLE
         if ($style) {
@@ -126,7 +126,7 @@ function install_app($app, $architecture, $global, $suggested, $failed, $use_cac
         $failed[$app_key] = 'download failed'
         return
     }
-    install_version $app $manifest $version $architecture $global $bucket $url $suggested $failed $prepared.dir $prepared.fname
+    install_version $app $manifest $version $architecture $global $bucket $url $suggested $failed $prepared.dir $prepared.fname -Updating:$Updating
 }
 
 function uninstall_version($app, $manifest, $version, $architecture, $global, $failed, $dir, $action, $reason = 'running process') {
@@ -146,7 +146,7 @@ function uninstall_version($app, $manifest, $version, $architecture, $global, $f
     }
 }
 
-function install_version($app, $manifest, $version, $architecture, $global, $bucket, $url, $suggested, $failed, $dir, $fname) {
+function install_version($app, $manifest, $version, $architecture, $global, $bucket, $url, $suggested, $failed, $dir, $fname, [Switch]$Updating) {
     $app_key = app_key $app $global
     $linked = $false
     # the installation modifies the extracted files, so they cannot be reused afterwards
@@ -172,7 +172,7 @@ function install_version($app, $manifest, $version, $architecture, $global, $buc
         save_installed_manifest $app $bucket $dir $url
         save_install_info @{ 'architecture' = $architecture; 'url' = $url; 'bucket' = $bucket } $dir
 
-        if ($manifest.suggest) {
+        if (!$Updating -and $manifest.suggest) {
             $suggested[$app] = $manifest.suggest
         }
 
