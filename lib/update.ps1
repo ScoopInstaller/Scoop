@@ -237,25 +237,32 @@ function remove_obsolete_wiring($ctx, $old_manifest, $new_manifest) {
     $old_dir = if ($ctx.renamed_from) { versiondir $ctx.renamed_from (Split-Path $ctx.dir -Leaf) $ctx.global } else { $ctx.dir }
     $old_current = "$(Split-Path $old_dir)\current"
     $old_persist_dir = if ($ctx.renamed_from) { persistdir $ctx.renamed_from $ctx.global } else { $ctx.persist_dir }
-    $paths = @(env_paths $new_manifest $current $ctx.persist_dir $ctx.new_architecture)
-    # the old paths were expanded with the version directory, a nightly manifest keeps the name 'nightly'
-    $version = Split-Path $ctx.dir -Leaf
+    $version = $ctx.version
+    $old_version = Split-Path $old_dir -Leaf
+    $old_app = if ($ctx.renamed_from) { $ctx.renamed_from } else { $ctx.app }
+    # a rename moved the old directory, so the record is the one read before it
+    $old_install = if ($ctx.install) { $ctx.install } else { install_info $old_app $old_version $ctx.global }
+    $paths = @(env_paths $new_manifest $current $ctx.persist_dir $ctx.new_architecture $version $ctx.global)
     if (get_config NO_JUNCTION) {
         # without junctions the paths point at the version directory
-        $removed = @(env_paths $old_manifest $old_dir $old_persist_dir $ctx.architecture)
+        $removed = @(env_paths $old_manifest $old_dir $old_persist_dir $ctx.architecture $old_version $ctx.global)
     } else {
-        $removed = @(env_paths $old_manifest $old_current $old_persist_dir $ctx.architecture) | Where-Object { $_ -notin $paths }
+        $removed = @(env_paths $old_manifest $old_current $old_persist_dir $ctx.architecture $old_version $ctx.global) | Where-Object { $_ -notin $paths }
     }
     if ($removed) {
         Remove-Path -Path $removed -Global:$ctx.global
         Remove-Path -Path $removed -TargetEnvVar $scoopPathEnvVar -Global:$ctx.global
     }
 
-    $names = @((arch_specific 'env_set' $new_manifest $ctx.new_architecture).PSObject.Properties.Name)
-    $removed = @((arch_specific 'env_set' $old_manifest $ctx.architecture).PSObject.Properties.Name) | Where-Object { $_ -notin $names }
-    foreach ($var in $removed) {
-        Set-EnvVar -Name $var -Value $null -Global:$ctx.global
-        Remove-Item "env:\$var" -ErrorAction SilentlyContinue
+    # the old values were expanded with whichever directory the old version was linked at
+    $old_ref = if (get_config NO_JUNCTION) { $old_dir } else { $old_current }
+    $kept = @(Get-ShimEnvSet $new_manifest $ctx.new_architecture $current $ctx.persist_dir $version $ctx.global | Where-Object { !$_.ShimScoped } | ForEach-Object { $_.Name })
+    $old = @(Get-ShimEnvOrder (Get-ShimEnvSet $old_manifest $ctx.architecture $old_ref $old_persist_dir $old_version $ctx.global |
+        Where-Object { $_.Name -and $_.Name -notin $kept }) -DependentsFirst)
+    $seen = @()
+    foreach ($entry in $old) {
+        if ($entry.Name -in $seen -or !(Remove-ShimEnvEntry $entry $ctx.global $old_install)) { continue }
+        $seen += $entry.Name
     }
 
     if ($old_manifest.psmodule.name -and $old_manifest.psmodule.name -ne $new_manifest.psmodule.name) {
@@ -300,10 +307,16 @@ function restore_app($ctx) {
     if (installed_manifest $app $old_version $ctx.global) {
         Write-Host "Restoring '$app' ($old_version)"
         $original_dir = $dir
+        $linkInfo = $null
         try {
             $dir = link_current $dir
-            link_app $old_manifest $dir $original_dir $persist_dir $ctx.global $ctx.architecture
+            $linkInfo = [PSCustomObject]@{ env_installed = [PSCustomObject]@{} }
+            link_app $old_manifest $dir $original_dir $persist_dir $ctx.global $ctx.architecture $linkInfo
+            save_env_installed $app $old_version $ctx.global $linkInfo.env_installed
         } catch {
+            if ($linkInfo) {
+                try { save_env_installed $app $old_version $ctx.global $linkInfo.env_installed } catch { Write-Verbose $_.Exception.Message }
+            }
             warn "'$app' ($old_version) was restored, but its links could not be recreated: $($_.Exception.Message)"
         }
     } else {
@@ -397,19 +410,26 @@ function switch_version($ctx) {
         if (report_failed_deps $installed $app $app_key $failed) { return }
     }
     $ctx.new_architecture = $installed_architecture
+    $linkInfo = $null
     try {
         Write-Host "Switching '$app' ($old_version -> $version)"
         remove_obsolete_wiring $ctx $old_manifest $installed
         $dir = link_current $installed_dir
-        link_app $installed $dir $installed_dir $ctx.persist_dir $global $installed_architecture
+        $linkInfo = [PSCustomObject]@{ env_installed = [PSCustomObject]@{} }
+        link_app $installed $dir $installed_dir $ctx.persist_dir $global $installed_architecture $linkInfo
+        save_env_installed $app $version $global $linkInfo.env_installed
         success "'$app' was switched to the installed $version."
     } catch {
         $failed[$app_key] = $_.Exception.Message
         error $_.Exception.Message
         # drop what the failed switch linked, then rebuild the links of the old version
+        if ($linkInfo) {
+            try { save_env_installed $app $version $global $linkInfo.env_installed } catch { Write-Verbose $_.Exception.Message }
+        }
         $installed_ctx = [PSCustomObject]@{
             app              = $app
             dir              = $installed_dir
+            version          = $ctx.old_version
             persist_dir      = $ctx.persist_dir
             global           = $global
             architecture     = $installed_architecture

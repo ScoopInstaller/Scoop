@@ -245,6 +245,29 @@ function install_info($app, $version, $global) {
     parse_json "$dir\install.json"
 }
 
+function save_env_installed($app, $version, $global, $written) {
+    $dir = versiondir $app $version $global
+    if (!(Test-Path -LiteralPath $dir -PathType Container)) { return }
+    $install = install_info $app $version $global
+    $fields = @{}
+    if ($install) { $install.PSObject.Properties | ForEach-Object { $fields[$_.Name] = $_.Value } }
+    $env_installed = [PSCustomObject]@{}
+    if ($install.env_installed) {
+        foreach ($property in $install.env_installed.PSObject.Properties) {
+            if ((Get-EnvVar -Name $property.Name -Global:$global) -ceq $property.Value.Value) {
+                $env_installed | Add-Member -NotePropertyName $property.Name -NotePropertyValue $property.Value
+            }
+        }
+    }
+    if ($written) {
+        foreach ($property in $written.PSObject.Properties) {
+            $env_installed | Add-Member -NotePropertyName $property.Name -NotePropertyValue $property.Value -Force
+        }
+    }
+    $fields.env_installed = $env_installed
+    save_install_info $fields $dir
+}
+
 function arch_specific($prop, $manifest, $architecture) {
     if ($manifest.architecture) {
         $val = $manifest.architecture.$architecture.$prop

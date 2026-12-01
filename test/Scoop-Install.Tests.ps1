@@ -164,13 +164,14 @@ Describe 'prepare_app' -Tag 'Scoop' {
         Mock Invoke-Installer { $true }
         Mock ensure_install_dir_not_in_path {}
         Mock link_current { $dir }
-        Mock link_app {}
+        Mock link_app { $result.env_installed = [PSCustomObject]@{ APP_SETTING = [PSCustomObject]@{ Value = 'x'; SessionValue = 'x' } } }
         Mock save_installed_manifest {}
         Mock save_install_info {}
         Mock show_notes {}
         Mock success {}
         install_version 'foo' $manifest '1.0' '64bit' $false 'main' $null @{} @{} $prepared.dir $prepared.fname
 
+        Should-Invoke save_install_info -Times 1 -ParameterFilter { $info.env_installed.APP_SETTING.Value -eq 'x' }
         Test-Path "$dir\.scoop-extracted" | Should-BeFalse
         prepare_app 'foo' '64bit' $false $manifest 'main' '1.0' $true $true $dir | Out-Null
         Should-Invoke Invoke-Extraction -Times 3
@@ -215,14 +216,33 @@ Describe 'link_app' -Tag 'Scoop' {
     }
 
     It 'should link through current and persist the version' {
-        link_app ([PSCustomObject]@{}) $current $version '/fake/persist' $false '64bit'
+        Mock env_set { [PSCustomObject]@{ APP_SETTING = [PSCustomObject]@{ Value = 'x'; SessionValue = 'x' } } }
+        $linkInfo = [PSCustomObject]@{ env_installed = [PSCustomObject]@{} }
+        link_app ([PSCustomObject]@{}) $current $version '/fake/persist' $false '64bit' $linkInfo
 
-        Should-Invoke New-ShimFromManifest -Times 1 -ParameterFilter { $dir -eq $current }
+        Should-Invoke New-ShimFromManifest -Times 1 -ParameterFilter { $dir -eq $current -and $Version -eq '1.0' }
         Should-Invoke create_startmenu_shortcuts -Times 1 -ParameterFilter { $dir -eq $current }
         Should-Invoke install_psmodule -Times 1 -ParameterFilter { $dir -eq $current }
-        Should-Invoke env_add_path -Times 1 -ParameterFilter { $dir -eq $current }
+        Should-Invoke env_add_path -Times 1 -ParameterFilter { $dir -eq $current -and $version -eq '1.0' }
+        Should-Invoke env_set -Times 1 -ParameterFilter { $dir -eq $current -and $version -eq '1.0' }
         Should-Invoke unlink_persist_data -Times 1 -ParameterFilter { $dir -eq $version }
         Should-Invoke persist_data -Times 1 -ParameterFilter { $original_dir -eq $version }
+        $linkInfo.env_installed.APP_SETTING.Value | Should-Be 'x'
+    }
+
+    It 'does not remove a matching environment value when the shim carries it' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        Mock Get-EnvVar { "$current\bin" }
+        Mock Set-EnvVar {}
+        Mock warn {}
+        $manifest = [PSCustomObject]@{
+            bin = @('env-host.exe')
+            env_set = [PSCustomObject]@{ 'env?:SCOOP_SHIM_DIR' = '$dir\bin' }
+        }
+
+        link_app $manifest $current $version '/fake/persist' $false '64bit'
+
+        Should-Invoke Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_SHIM_DIR' }
     }
 }
 
@@ -240,6 +260,45 @@ Describe 'link_current' -Tag 'Scoop' {
         ((Get-Item $record).LastWriteTimeUtc -gt [datetime]::UtcNow.AddMinutes(-1)) | Should-BeTrue
     }
 }
+Describe 'save_env_installed' -Tag 'Scoop' {
+    It 'persists empty and written values without dropping install info' {
+        $dir = Join-Path $TestDrive 'foo\1.0'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        [IO.File]::WriteAllText("$dir\scoop-install.json", '{"architecture":"64bit","bucket":"main"}')
+        Mock versiondir { $dir }
+
+        save_env_installed 'foo' '1.0' $false ([PSCustomObject]@{})
+        $info = install_info 'foo' '1.0' $false
+
+        $info.architecture | Should-Be '64bit'
+        $info.bucket | Should-Be 'main'
+        $info.env_installed.PSObject.Properties.Name | Should-BeNull
+
+        save_env_installed 'foo' '1.0' $false ([PSCustomObject]@{ APP_SETTING = [PSCustomObject]@{ Value = 'x'; SessionValue = 'x' } })
+        $info = install_info 'foo' '1.0' $false
+
+        $info.env_installed.APP_SETTING.Value | Should-Be 'x'
+    }
+
+    It 'round-trips multiline environment values' {
+        $dir = Join-Path $TestDrive 'foo\1.0-multiline'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        [IO.File]::WriteAllText("$dir\scoop-install.json", '{}')
+        Mock versiondir { $dir }
+        $value = "first`nsecond`tthird"
+        $written = [PSCustomObject]@{ APP_SETTING = [PSCustomObject]@{ Value = $value; SessionValue = $value } }
+
+        save_env_installed 'foo' '1.0-multiline' $false $written
+        $json = Get-Content -LiteralPath "$dir\scoop-install.json" -Raw -Encoding UTF8
+        [regex]::IsMatch($json, '"Value"\s*:\s*"first\\nsecond\\tthird"') | Should-BeTrue
+        [regex]::IsMatch($json, '"SessionValue"\s*:\s*"first\\nsecond\\tthird"') | Should-BeTrue
+        $info = install_info 'foo' '1.0-multiline' $false
+
+        $info.env_installed.APP_SETTING.Value | Should-Be $value
+        $info.env_installed.APP_SETTING.SessionValue | Should-Be $value
+    }
+}
+
 Describe 'unlink_app' -Tag 'Scoop' {
     BeforeAll {
         $current = '/fake/app/current'
@@ -250,6 +309,7 @@ Describe 'unlink_app' -Tag 'Scoop' {
         Mock uninstall_psmodule {}
         Mock env_rm_path {}
         Mock env_rm {}
+        Mock install_info { [PSCustomObject]@{ env_installed = [PSCustomObject]@{} } }
         Mock unlink_persist_data {}
     }
 
@@ -258,6 +318,7 @@ Describe 'unlink_app' -Tag 'Scoop' {
 
         Should-Invoke uninstall_psmodule -Times 1 -ParameterFilter { $dir -eq $current }
         Should-Invoke env_rm_path -Times 1 -ParameterFilter { $dir -eq $current }
+        Should-Invoke env_rm -Times 1 -ParameterFilter { $dir -eq $current }
         Should-Invoke unlink_persist_data -Times 1 -ParameterFilter { $dir -eq $version }
     }
 }
@@ -323,11 +384,57 @@ Describe 'remove_obsolete_wiring' -Tag 'Scoop' {
     It 'should remove the dropped environment entries' {
         $old = [PSCustomObject]@{ env_set = [PSCustomObject]@{ OLD_VAR = 'x' } }
         $new = [PSCustomObject]@{ env_set = [PSCustomObject]@{ KEPT_VAR = 'y' } }
+        Mock Get-EnvVar { 'x' } -ParameterFilter { $Name -eq 'OLD_VAR' }
+        Mock install_info { [PSCustomObject]@{ env_installed = [PSCustomObject]@{ OLD_VAR = [PSCustomObject]@{ Value = 'x'; SessionValue = 'x' } } } }
 
         remove_obsolete_wiring $ctx $old $new
 
         Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'OLD_VAR' }
         Should-Invoke Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'KEPT_VAR' }
+    }
+
+    It 'should clear a scoped value the new manifest declares differently' {
+        Mock Get-EnvVar { 'v1' }
+        $old = [PSCustomObject]@{ env_set = [PSCustomObject]@{ 'env?:FOO' = 'v1' } }
+        $new = [PSCustomObject]@{ env_set = [PSCustomObject]@{ 'env?:FOO' = 'v2' } }
+
+        remove_obsolete_wiring $ctx $old $new
+
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'FOO' -and $Value -eq '' }
+
+        # a value someone else put there is not this update's to clear
+        Mock Get-EnvVar { 'someone-else' }
+        remove_obsolete_wiring $ctx $old $new
+
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'FOO' -and $Value -eq '' }
+    }
+
+    It 'should expand the old values with the directory the old version was linked at' {
+        # without junctions the old version was linked at its version directory, not at 'current'
+        Mock get_config { $true } -ParameterFilter { $Name -eq 'NO_JUNCTION' }
+        Mock Get-EnvVar { '/fake/app/1.0\bin' }
+        $old = [PSCustomObject]@{ env_set = [PSCustomObject]@{ 'env?:FOO' = '$dir\bin' } }
+        $new = [PSCustomObject]@{ env_set = [PSCustomObject]@{ 'env?:FOO' = '$dir\bin' } }
+
+        remove_obsolete_wiring $ctx $old $new
+
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'FOO' -and $Value -eq '' }
+    }
+
+    It 'should keep a value the record never wrote, after a rename' {
+        Mock Get-EnvVar { 'x' }
+        # the rename moved the old directory, so the record has to be the one read before it
+        Mock install_info { throw 'the old directory is gone' }
+        $renamed = [PSCustomObject]@{
+            app = 'bar'; dir = '/fake/app/1.0'; version = '2.0'; persist_dir = '/fake/persist'
+            global = $false; architecture = '64bit'; new_architecture = '64bit'; renamed_from = 'foo'
+            install = [PSCustomObject]@{ env_installed = [PSCustomObject]@{} }
+        }
+        $old = [PSCustomObject]@{ env_set = [PSCustomObject]@{ 'env?:FOO' = 'x' } }
+
+        remove_obsolete_wiring $renamed $old ([PSCustomObject]@{})
+
+        Should-Invoke Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'FOO' }
     }
 
     It 'should remove the dropped paths' {
@@ -347,6 +454,30 @@ Describe 'remove_obsolete_wiring' -Tag 'Scoop' {
         remove_obsolete_wiring $ctx $old $new
 
         Should-Invoke Remove-Path -ParameterFilter { (Get-AbsolutePath '/fake/app/1.0/scripts') -in $Path }
+    }
+
+    It 'uses the requested version when pruning env_add_path' {
+        $version_ctx = [PSCustomObject]@{
+            app              = 'foo'
+            dir              = '/fake/app/1.0'
+            version          = '2.0'
+            persist_dir      = '/fake/persist'
+            global           = $false
+            architecture     = '64bit'
+            new_architecture = '64bit'
+        }
+        $old = [PSCustomObject]@{
+            env_add_path = @('%APP_BIN%')
+            env_set = [PSCustomObject]@{ APP_BIN = '$dir\$version\scripts' }
+        }
+        $new = [PSCustomObject]@{
+            env_add_path = @('%APP_BIN%')
+            env_set = [PSCustomObject]@{ APP_BIN = '$dir\$version\scripts' }
+        }
+
+        remove_obsolete_wiring $version_ctx $old $new
+
+        Should-Invoke Remove-Path -ParameterFilter { '\fake\app\current\1.0\scripts' -in $Path }
     }
 
     It 'should keep the module when the name did not change' {
@@ -397,6 +528,34 @@ Describe 'restore_app' -Tag 'Scoop' {
         restore_app $ctx
 
         Should-Invoke warn -Times 1
+    }
+
+    It 'keeps ownership when restore skips a value that survived the failed update' {
+        $ctx = [PSCustomObject]@{
+            app          = 'foo'
+            dir          = '/fake/app/1.0'
+            persist_dir  = '/fake/persist'
+            global       = $false
+            architecture = '64bit'
+            old_manifest = [PSCustomObject]@{ version = '1.0' }
+            old_version  = '1.0'
+            backup       = $null
+        }
+        $saveDir = Join-Path $TestDrive 'foo\1.0'
+        New-Item -ItemType Directory -Path $saveDir -Force | Out-Null
+        Mock installed_manifest { [PSCustomObject]@{ version = '1.0' } }
+        Mock versiondir { $saveDir }
+        Mock install_info {
+            [PSCustomObject]@{ env_installed = [PSCustomObject]@{ SCOOP_DEFAULT = [PSCustomObject]@{ Value = '1'; SessionValue = '1' } } }
+        }
+        Mock Get-EnvVar { '1' }
+        Mock link_current { '/fake/app/current' }
+        Mock link_app { $result.env_installed = [PSCustomObject]@{} }
+        Mock save_install_info { $script:savedInfo = $info }
+
+        restore_app $ctx
+
+        $script:savedInfo.env_installed.SCOOP_DEFAULT.Value | Should-Be '1'
     }
 }
 
@@ -469,6 +628,43 @@ Describe 'env add and remove path' -Tag 'Scoop', 'Windows' {
         Should-Invoke -CommandName Remove-Path -Times 0 -ParameterFilter { $Path -like $PSScriptRoot }
     }
 
+    It 'should not evaluate a PowerShell expression in env_add_path' {
+        Mock Add-Path {}
+        $marker = Join-Path $TestDrive 'env-add-path-expression-ran'
+        $manifest = @{ 'env_add_path' = @("`$(Set-Content -LiteralPath '$marker' -Value ran)") }
+
+        env_add_path $manifest $testdir $persist_dir $global
+
+        (Test-Path -LiteralPath $marker) | Should-BeFalse
+    }
+
+    It 'should read a value the manifest declares for the path' {
+        Mock Add-Path {}
+        # a shim-only declaration never reaches the shell, so the path has to come from the manifest
+        $manifest = @{
+            'env_set'      = [pscustomobject]@{ 'env!:APP_HOME' = '$dir' }
+            'env_add_path' = @('$env:APP_HOME\bin')
+        }
+
+        env_add_path $manifest $testdir $persist_dir $global
+
+        Should-Invoke -CommandName Add-Path -Times 1 -ParameterFilter { $Path -eq "$testdir\bin" }
+    }
+
+    It 'should read the value a default leaves in place' {
+        Mock Add-Path {}
+        Mock Get-EnvVar {}
+        Mock Get-EnvVar { "$persist_dir\custom" } -ParameterFilter { $Name -eq 'APP_HOME' }
+        $manifest = @{
+            'env_set'      = [pscustomobject]@{ 'env?:APP_HOME' = '$dir' }
+            'env_add_path' = @('%APP_HOME%')
+        }
+
+        env_add_path $manifest $testdir $persist_dir $global
+
+        Should-Invoke -CommandName Add-Path -Times 1 -ParameterFilter { $Path -eq "$persist_dir\custom" }
+    }
+
     It 'should expand $persist_dir and $dir in env_add_path' {
         Mock Add-Path {}
         Mock Remove-Path {}
@@ -531,6 +727,552 @@ Describe 'env add and remove path' -Tag 'Scoop', 'Windows' {
         Mock Get-EnvVar { $null }
         env_add_path $manifest $testdir $persist_dir $global
         Should-Invoke -CommandName Remove-Item -Times 1 -ParameterFilter { $Path -eq "env:$scoopPathEnvVar" }
+    }
+}
+
+Describe 'env_set' -Tag 'Scoop', 'Windows' {
+    BeforeEach {
+        Mock Set-EnvVar {}
+        Mock Set-Content {}
+        Mock warn {}
+        # this body reads neither env form, so every entry reaches the environment
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.4.0'; Features = @('expand', 'dp0') } }
+        $shimdir = Join-Path $TestDrive 'shims'
+        Mock shimdir { $shimdir }
+        $null = New-Item -ItemType Directory -Path $shimdir -Force
+    }
+
+    It 'writes a value the body cannot read into the environment' {
+        # the BeforeEach body has neither 'env' for a default nor 'expand' for a marker
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject]@{
+                'env?:SCOOP_DEFAULT' = '$dir\bin'
+                'env!:SCOOP_VAR'     = '%TEMP%\app'
+            } }
+
+        env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_DEFAULT' -and $Value -eq "$TestDrive\bin" }
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_VAR' -and $Value -eq '%TEMP%\app' }
+    }
+
+    It 'does not evaluate PowerShell expressions in env_set values' {
+        $marker = Join-Path $TestDrive 'env-set-expression-ran'
+        $value = "`$(Set-Content -LiteralPath '$marker' -Value ran)"
+        $manifest = @{ bin = @('helper.ps1'); env_set = [pscustomobject]@{ SCOOP_LITERAL = $value } }
+
+        env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_LITERAL' -and $Value -eq $value }
+        (Test-Path -LiteralPath $marker) | Should-BeFalse
+    }
+
+    It 'expands an environment name and keeps the text after it' {
+        [Environment]::SetEnvironmentVariable('SCOOP_TEST(ROOT)', $TestDrive, 'Process')
+        $env:SCOOP_TEST_USER = 'alice'
+        try {
+            $manifest = @{ bin = @('helper.ps1'); env_set = [pscustomobject]@{
+                    SCOOP_BRACED = '${env:SCOOP_TEST(ROOT)}\app'
+                    SCOOP_SUFFIX = '$env:SCOOP_TEST_USER.config'
+                } }
+            env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_BRACED' -and $Value -eq "$TestDrive\app" }
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_SUFFIX' -and $Value -eq 'alice.config' }
+        } finally {
+            [Environment]::SetEnvironmentVariable('SCOOP_TEST(ROOT)', $null, 'Process')
+            Remove-Item 'env:\SCOOP_TEST_USER' -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'expands the directory and version forms a manifest names' {
+        $dir = Join-Path $TestDrive 'apps\foo\current'
+        $manifest = @{ bin = @('helper.ps1'); env_set = [pscustomobject]@{
+                APP_TOOLS   = '$scoopdir\tools'
+                APP_PEER    = '$(appdir msys2 $global)\usr\bin'
+                APP_USER    = '$(appdir msys2)\usr\bin'
+                APP_VERSION = '$version\config'
+            } }
+
+        env_set $manifest $dir $TestDrive $false '64bit' '2.0'
+
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_TOOLS' -and $Value -eq "$scoopdir\tools" }
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_PEER' -and $Value -eq "$TestDrive\apps\msys2\usr\bin" }
+        # without '$global' the manifest asks for the user scope even when this app is global
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_USER' -and $Value -eq "$(appdir msys2 $false)\usr\bin" }
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_VERSION' -and $Value -eq '2.0\config' }
+    }
+
+    It 'leaves an expression it does not know as written' {
+        $manifest = @{ bin = @('helper.ps1'); env_set = [pscustomobject]@{ APP_CMD = '$(Get-Date)' } }
+
+        env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_CMD' -and $Value -eq '$(Get-Date)' }
+    }
+
+    It 'keeps a default that is already set anywhere' {
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject]@{ 'env?:SCOOP_DEFAULT' = 'a'; 'env!:SCOOP_FORCED' = 'b' } }
+        Mock Get-EnvVar { 'already-there' }
+
+        env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+        Should-Invoke -CommandName Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_DEFAULT' }
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_FORCED' -and $Value -eq 'b' }
+
+        $env:SCOOP_DEFAULT = 'from-shell'
+        try {
+            Mock Get-EnvVar {}
+            env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+            Should-Invoke -CommandName Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_DEFAULT' }
+            Should-Invoke -CommandName Set-EnvVar -Times 2 -ParameterFilter { $Name -eq 'SCOOP_FORCED' }
+        } finally {
+            Remove-Item 'env:\SCOOP_DEFAULT' -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'reads the value a default leaves in place' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        Mock Get-EnvVar { 'from-user' } -ParameterFilter { $Name -eq 'SCOOP_HOME' -and -not $Global }
+        Mock Get-EnvVar { 'from-machine' } -ParameterFilter { $Name -eq 'SCOOP_HOME' -and $Global }
+        $manifest = @{ bin = @('helper.ps1'); env_set = [pscustomobject][ordered]@{
+                'env?:SCOOP_HOME' = '$dir'
+                'env!:SCOOP_CONF' = '$env:SCOOP_HOME\config'
+            } }
+
+        env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+        # the default yields to what the app will see, which is the user value and not the declaration
+        Should-Invoke Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_HOME' }
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_CONF' -and $Value -eq 'from-user\config' }
+    }
+
+    It 'keeps a value whose expansion would lose its quotes out of the shim' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        $env:SCOOP_QUOTED = '"hello world"'
+        try {
+            $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
+                    SCOOP_BASE        = '%SCOOP_QUOTED%'
+                    'env!:SCOOP_COPY' = '%SCOOP_BASE%'
+                } }
+
+            env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+            # the body would strip the quotes the registry keeps, so the copy cannot live in a shim
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_COPY' }
+        } finally {
+            Remove-Item 'env:\SCOOP_QUOTED' -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'writes a global default even when the installer has one of their own' {
+        Mock Get-EnvVar {}
+        Mock Get-EnvVar { 'admin-only' } -ParameterFilter { -not $Global }
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject]@{ 'env?:SCOOP_DEFAULT' = 'a' } }
+
+        env_set $manifest $TestDrive $TestDrive $true '64bit'
+
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_DEFAULT' -and $Global }
+    }
+
+    It 'names the missing feature when a %~dp0 value has to fall back' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.4.0'; Features = @('env', 'env-force', 'expand') } }
+        Mock warn {}
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject]@{ 'env!:SCOOP_MARKS' = '%~dp0lib' } }
+
+        env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+        # nothing but a shim can resolve it, so it is named rather than written as dead text
+        Should-Invoke -CommandName Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_MARKS' }
+        Should-Invoke -CommandName warn -Times 1 -ParameterFilter { $msg -like "*SCOOP_MARKS*dp0*" }
+    }
+
+    It 'names a %~dp0 value that has no shim to live in' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        Mock warn {}
+        $manifest = @{ env_set = [pscustomobject]@{ 'env!:SCOOP_MARKS' = '%~dp0lib' } }
+
+        env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+        Should-Invoke -CommandName Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_MARKS' }
+        Should-Invoke -CommandName warn -Times 1 -ParameterFilter { $msg -like "*SCOOP_MARKS*shim*" }
+    }
+
+    It 'leaves an entry that reads itself where it is' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject]@{ 'env!:SCOOP_PATH' = '$env:SCOOP_PATH;$dir\bin' } }
+
+        env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+        # a value that extends its own variable belongs in the shim, not in the environment of every program
+        Should-Invoke -CommandName Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_PATH' }
+    }
+
+    It 'rejects environment self-references that cannot be removed safely' {
+        Mock abort { throw $msg }
+        $manifest = @{ bin = @('helper.ps1'); env_set = [pscustomobject]@{ 'env!:PATH' = '$env:PATH;$dir\bin' } }
+
+        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*cannot reference itself*'
+
+        $manifest.env_set.'env!:PATH' = '%PATH%;$dir\bin'
+        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*cannot reference itself*'
+    }
+
+    It 'keeps values dependent on env_set declarations in the environment' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        Mock Set-EnvVar { Set-Item "env:\$Name" $Value }
+        Mock Add-Path {}
+        [IO.File]::WriteAllText("$TestDrive\env-host.exe", 'not a real binary')
+        $manifest = @{ version = 'nightly'; bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
+            'env!:APP_SOURCE' = '"quoted value"'
+            'env!:APP_COPY' = '$env:APP_SOURCE'
+            'env!:APP_VERSION' = '$version'
+        } }
+        try {
+            env_set $manifest $TestDrive $TestDrive $false '64bit' 'nightly-20261201'
+            New-ShimFromManifest $manifest $TestDrive $false '64bit' $TestDrive 'nightly-20261201'
+
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_SOURCE' -and $Value -eq '"quoted value"' }
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_COPY' -and $Value -eq '"quoted value"' }
+            @(Get-Content -LiteralPath "$shimdir\env-host.shim" -Encoding UTF8) | Should-BeCollection @(
+                "path = `"$TestDrive\env-host.exe`"",
+                'env!:APP_VERSION = nightly-20261201'
+            )
+        } finally {
+            Remove-Item 'env:\APP_SOURCE','env:\APP_COPY' -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'writes a multi-level dependency chain in order' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.4.0'; Features = @('expand', 'dp0') } }
+        Mock Set-EnvVar { Set-Item "env:\$Name" $Value }
+        # alphabetical key order is opposite to the dependency order
+        $manifest = @{
+            bin     = @('env-host.exe')
+            env_set = [pscustomobject][ordered]@{
+                'SCOOP_ROOT' = $TestDrive
+                'APP_HOME' = '$env:SCOOP_ROOT\home'
+                'APP_CONFIG' = '$env:APP_HOME\config'
+            }
+        }
+        try {
+            env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+            Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_HOME' -and $Value -eq "$TestDrive\home" }
+            Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_CONFIG' -and $Value -eq "$TestDrive\home\config" }
+        } finally {
+            Remove-Item 'env:\SCOOP_ROOT','env:\APP_HOME' -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'keeps values changed by shim parsing in the environment' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        Mock Add-Path {}
+        [IO.File]::WriteAllText("$TestDrive\env-host.exe", 'not a real binary')
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject]@{
+            'env!:APP_QUOTED' = '"-Dgreeting=hello world"'
+            'env!:APP_SPACED' = ' leading and trailing '
+        } }
+
+        env_set $manifest $TestDrive $TestDrive $false '64bit'
+        New-ShimFromManifest $manifest $TestDrive $false '64bit' $TestDrive
+
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_QUOTED' -and $Value -eq '"-Dgreeting=hello world"' }
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_SPACED' -and $Value -eq ' leading and trailing ' }
+        @(Get-Content -LiteralPath "$shimdir\env-host.shim" -Encoding UTF8) | Should-BeCollection @(
+            "path = `"$TestDrive\env-host.exe`""
+        )
+    }
+
+    It 'keeps multiline values out of the shim file' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        Mock Add-Path {}
+        [IO.File]::WriteAllText("$TestDrive\env-host.exe", 'not a real binary')
+        $value = "first`nsecond"
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject]@{ 'env!:APP_CONFIG' = $value } }
+
+        env_set $manifest $TestDrive $TestDrive $false '64bit'
+        New-ShimFromManifest $manifest $TestDrive $false '64bit' $TestDrive
+
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_CONFIG' -and $Value -eq $value }
+        @(Get-Content -LiteralPath "$shimdir\env-host.shim" -Encoding UTF8) | Should-BeCollection @(
+            "path = `"$TestDrive\env-host.exe`""
+        )
+    }
+
+    It 'keeps a %~dp0 value in the shim' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        Mock Add-Path {}
+        [IO.File]::WriteAllText("$TestDrive\env-host.exe", 'not a real binary')
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject]@{ 'env!:SCOOP_DP0' = '%~dp0data' } }
+
+        env_set $manifest $TestDrive $TestDrive $false '64bit'
+        New-ShimFromManifest $manifest $TestDrive $false '64bit' $TestDrive
+
+        # a value only a shim can resolve has nowhere else to go
+        Should-Invoke -CommandName Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_DP0' }
+        @(Get-Content -LiteralPath "$shimdir\env-host.shim" -Encoding UTF8) | Should-BeCollection @(
+            "path = `"$TestDrive\env-host.exe`"",
+            'env!:SCOOP_DP0 = %~dp0data'
+        )
+    }
+
+    It 'keeps the fallback when one bin is not run through a shim' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        $env_set = [pscustomobject]@{ 'env?:SCOOP_SHIM_DIR' = '$dir\bin' }
+
+        # a script wrapper reads no .shim
+        env_set @{ bin = @('helper.ps1', 'env-host.exe'); env_set = $env_set } $TestDrive $TestDrive $false '64bit'
+
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_SHIM_DIR' -and $Value -eq "$TestDrive\bin" }
+    }
+
+    It 'keeps a value in the shim when a shortcut starts the app without it' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        Mock Add-Path {}
+        [IO.File]::WriteAllText("$TestDrive\env-host.exe", 'not a real binary')
+        $env_set = [pscustomobject]@{ 'env?:SCOOP_SHIM_DIR' = '$dir\bin' }
+
+        env_set @{ bin = @('env-host.exe'); shortcuts = @(, @('env-host.exe', 'Env Host')); env_set = $env_set } $TestDrive $TestDrive $false '64bit'
+
+        # 'env?:' is a default, so a launch path that skips the shim sees the user's own value, not a new global one
+        Should-Invoke -CommandName Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_SHIM_DIR' }
+    }
+
+    It 'keeps a value another entry names in the environment, so a shim line can read it' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        Mock Set-EnvVar { Set-Item "env:\$Name" $Value }
+        Mock Add-Path {}
+        [IO.File]::WriteAllText("$TestDrive\env-host.exe", 'not a real binary')
+        # the second entry names the first, the third keeps the reference for Windows to expand
+        $manifest = @{
+            bin     = @('env-host.exe')
+            env_set = [pscustomobject][ordered]@{
+                'env!:SCOOP_LINK_A' = $TestDrive
+                'env!:SCOOP_LINK_B' = '$env:SCOOP_LINK_A\data'
+                'env!:SCOOP_LINK_C' = '%SCOOP_LINK_A%\pct'
+            }
+        }
+        try {
+            env_set $manifest $TestDrive $TestDrive $false '64bit'
+            New-ShimFromManifest $manifest $TestDrive $false '64bit' $TestDrive
+
+            Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_LINK_A' }
+            @(Get-Content -LiteralPath "$shimdir\env-host.shim" -Encoding UTF8) | Should-BeCollection @(
+                "path = `"$TestDrive\env-host.exe`"",
+                "env!:SCOOP_LINK_B = $TestDrive\data",
+                'env!:SCOOP_LINK_C = %SCOOP_LINK_A%\pct'
+            )
+        } finally {
+            Remove-Item 'env:\SCOOP_LINK_A' -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'gives each entry the value an earlier one sets' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force') } }
+        Mock Set-EnvVar { Set-Item "env:\$Name" $Value }
+        Mock Add-Path {}
+        [IO.File]::WriteAllText("$TestDrive\env-host.exe", 'not a real binary')
+        $manifest = @{
+            bin     = @('env-host.exe')
+            env_set = [pscustomobject][ordered]@{
+                'SCOOP_CHAIN_A'       = $TestDrive
+                'SCOOP_CHAIN_ENV'     = '$env:SCOOP_CHAIN_A\bin'
+                'env!:SCOOP_CHAIN_FI' = '$env:SCOOP_CHAIN_A\lib'
+            }
+        }
+        try {
+            env_set $manifest $TestDrive $TestDrive $false '64bit'
+            New-ShimFromManifest $manifest $TestDrive $false '64bit' $TestDrive
+
+            Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_CHAIN_ENV' -and $Value -eq "$TestDrive\bin" }
+            @(Get-Content -LiteralPath "$shimdir\env-host.shim" -Encoding UTF8) | Should-BeCollection @(
+                "path = `"$TestDrive\env-host.exe`"",
+                "env!:SCOOP_CHAIN_FI = $TestDrive\lib"
+            )
+        } finally {
+            Remove-Item 'env:\SCOOP_CHAIN_A' -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'env_set with a %VAR% reference' -Tag 'Scoop', 'Windows' {
+    BeforeEach {
+        Mock Set-EnvVar {}
+        Mock Set-Content {}
+        Mock warn {}
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        $manifest = @{ bin = @('helper.ps1'); env_set = [pscustomobject]@{ 'env!:APP_OPTS' = '%APP_BASE% --config $dir\config' } }
+    }
+
+    It 'leaves a cross-variable reference for Windows to expand' {
+        $env:APP_BASE = '--fast'
+        try {
+            env_set $manifest 'C:\app' 'C:\persist' $false '64bit'
+
+            # the registry keeps the chain, while this shell gets today's expanded value
+            Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_OPTS' -and $Value -eq '%APP_BASE% --config C:\app\config' }
+            Should-Invoke -CommandName Set-Content -Times 1 -ParameterFilter { $Value -eq '--fast --config C:\app\config' }
+        } finally {
+            Remove-Item 'env:\APP_BASE' -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+Describe 'env_rm' -Tag 'Scoop', 'Windows' {
+    BeforeEach {
+        Mock Set-EnvVar {}
+        Mock Set-Content {}
+    }
+
+    It 'removes dependent variables before the values they expand' {
+        $env:APP_ROOT = "$TestDrive\app"
+        $env:ZZ_CONFIG = "$TestDrive\app\bin"
+        Mock Get-EnvVar { "$TestDrive\app" } -ParameterFilter { $Name -eq 'APP_ROOT' }
+        Mock Get-EnvVar { '%APP_ROOT%\bin' } -ParameterFilter { $Name -eq 'ZZ_CONFIG' }
+        Mock Set-EnvVar { if (!$Value) { Remove-Item "env:\$Name" -ErrorAction SilentlyContinue } }
+        $manifest = [PSCustomObject]@{ env_set = [PSCustomObject][ordered]@{
+            APP_ROOT = '$dir\app'
+            ZZ_CONFIG = '%APP_ROOT%\bin'
+        } }
+        try {
+            env_rm $manifest $TestDrive $TestDrive $false '64bit'
+
+            (Test-Path env:\APP_ROOT) | Should-BeFalse
+            (Test-Path env:\ZZ_CONFIG) | Should-BeFalse
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_ROOT' }
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'ZZ_CONFIG' }
+        } finally {
+            Remove-Item 'env:\APP_ROOT','env:\ZZ_CONFIG' -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'takes back a value it wrote and leaves one it did not' {
+        # a plain entry is held to the same rule as a shim-scoped one
+        $manifest = [PSCustomObject]@{ env_set = [PSCustomObject]@{ 'env!:APP_OPTS' = '--config $dir\config'; 'SCOOP_PLAIN' = 'x' } }
+        Mock Get-EnvVar { '--config C:\app\config' } -ParameterFilter { $Name -eq 'APP_OPTS' }
+        Mock Get-EnvVar { 'x' } -ParameterFilter { $Name -eq 'SCOOP_PLAIN' }
+
+        env_rm $manifest 'C:\app' 'C:\persist' $false '64bit'
+
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_OPTS' -and !$Value }
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_PLAIN' -and !$Value }
+
+        Mock Get-EnvVar { 'someone-else' }
+        env_rm $manifest 'C:\app' 'C:\persist' $false '64bit'
+
+        Should-Invoke -CommandName Set-EnvVar -Times 2
+    }
+
+    It 'leaves a value alone when it changed only by case' {
+        $manifest = [PSCustomObject]@{ env_set = [PSCustomObject]@{ SCOOP_CASE = 'value' } }
+        $env:SCOOP_CASE = 'VALUE'
+        try {
+            # the registry holds another case, so it is not this entry's value
+            Mock Get-EnvVar { 'VALUE' }
+            env_rm $manifest 'C:\app' 'C:\persist' $false '64bit'
+
+            Should-Invoke Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_CASE' }
+            $env:SCOOP_CASE | Should-Be 'VALUE'
+
+            # the registry does match, but the shell already holds another case, so the shell copy stays
+            Mock Get-EnvVar { 'value' }
+            env_rm $manifest 'C:\app' 'C:\persist' $false '64bit'
+
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_CASE' -and !$Value }
+            $env:SCOOP_CASE | Should-Be 'VALUE'
+        } finally {
+            Remove-Item env:\SCOOP_CASE -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'keeps a pre-existing default absent from the write record' {
+        $manifest = [PSCustomObject]@{ env_set = [PSCustomObject]@{ 'env?:SCOOP_DEFAULT' = '1' } }
+        $installInfo = [PSCustomObject]@{ env_installed = [PSCustomObject]@{} }
+        Mock Get-EnvVar { '1' }
+
+        env_rm $manifest 'C:\app' 'C:\persist' $false '64bit' $null $installInfo
+
+        Should-Invoke Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_DEFAULT' }
+
+        $installInfo.env_installed = [PSCustomObject]@{ SCOOP_DEFAULT = [PSCustomObject]@{ Value = '1'; SessionValue = '1' } }
+        env_rm $manifest 'C:\app' 'C:\persist' $false '64bit' $null $installInfo
+
+        Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_DEFAULT' -and !$Value }
+    }
+
+    It 'cleans a global value using the installing account value' {
+        $manifest = [PSCustomObject]@{ env_set = [PSCustomObject]@{ APP_CONFIG = '$env:USERPROFILE\app.cfg' } }
+        $installInfo = [PSCustomObject]@{
+            env_installed = [PSCustomObject]@{
+                APP_CONFIG = [PSCustomObject]@{ Value = 'C:\Users\installer\app.cfg'; SessionValue = 'C:\Users\installer\app.cfg' }
+            }
+        }
+        $oldUserProfile = $env:USERPROFILE
+        $env:USERPROFILE = 'C:\Users\uninstaller'
+        $env:APP_CONFIG = 'C:\Users\installer\app.cfg'
+        Mock Get-EnvVar { 'C:\Users\installer\app.cfg' }
+        try {
+            env_rm $manifest 'C:\app' 'C:\persist' $true '64bit' $null $installInfo
+
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_CONFIG' -and !$Value }
+            Test-Path env:\APP_CONFIG | Should-BeFalse
+        } finally {
+            $env:USERPROFILE = $oldUserProfile
+            Remove-Item env:\APP_CONFIG -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'uses the saved session value for percent-variable entries' {
+        $manifest = [PSCustomObject]@{ env_set = [PSCustomObject]@{ APP_TEMP = '%TEMP%\app' } }
+        $installInfo = [PSCustomObject]@{
+            env_installed = [PSCustomObject]@{
+                APP_TEMP = [PSCustomObject]@{ Value = '%TEMP%\app'; SessionValue = 'C:\Users\installer\Temp\app' }
+            }
+        }
+        $oldTemp = $env:TEMP
+        $oldAppTemp = $env:APP_TEMP
+        $env:TEMP = 'C:\Users\uninstaller\Temp'
+        $env:APP_TEMP = 'C:\Users\installer\Temp\app'
+        Mock Get-EnvVar { '%TEMP%\app' }
+        try {
+            env_rm $manifest 'C:\app' 'C:\persist' $true '64bit' $null $installInfo
+
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_TEMP' -and !$Value }
+            Test-Path env:\APP_TEMP | Should-BeFalse
+        } finally {
+            $env:TEMP = $oldTemp
+            if ($null -eq $oldAppTemp) { Remove-Item env:\APP_TEMP -ErrorAction SilentlyContinue } else { $env:APP_TEMP = $oldAppTemp }
+        }
+    }
+}
+
+Describe 'env_rm with a shim-scoped entry' -Tag 'Scoop', 'Windows' {
+    BeforeEach {
+        Mock Set-EnvVar {}
+        Mock Set-Content {}
+    }
+
+    It 'removes only the variables it put into the environment' {
+        $manifest = [PSCustomObject]@{ env_set = [PSCustomObject]@{ 'env?:SCOOP_SHIM_ONLY' = '$dir\bin'; 'SCOOP_PLAIN' = 'b' } }
+        $installInfo = [PSCustomObject]@{
+            env_installed = [PSCustomObject]@{
+                SCOOP_SHIM_ONLY = [PSCustomObject]@{ Value = "$TestDrive\bin"; SessionValue = "$TestDrive\bin" }
+                SCOOP_PLAIN = [PSCustomObject]@{ Value = 'b'; SessionValue = 'b' }
+            }
+        }
+        Mock Get-EnvVar { 'someone-else' } -ParameterFilter { $Name -eq 'SCOOP_SHIM_ONLY' }
+        Mock Get-EnvVar { 'b' } -ParameterFilter { $Name -eq 'SCOOP_PLAIN' }
+
+        env_rm $manifest $TestDrive $TestDrive $false '64bit' $null $installInfo
+
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_PLAIN' }
+        Should-Invoke -CommandName Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_SHIM_ONLY' }
+
+        Mock Get-EnvVar { "$TestDrive\bin" } -ParameterFilter { $Name -eq 'SCOOP_SHIM_ONLY' }
+        env_rm $manifest $TestDrive $TestDrive $false '64bit' $null $installInfo
+
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_SHIM_ONLY' }
     }
 }
 
