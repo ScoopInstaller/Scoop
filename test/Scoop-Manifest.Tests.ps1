@@ -32,8 +32,13 @@ Describe 'JSON parse and beautify' -Tag 'Scoop' {
         }
         It '<_>' -ForEach $manifests {
             $pretty_json = (parse_json "$format\unformatted\$_") | ConvertToPrettyJson
-            $correct = (Get-Content "$format\formatted\$_") -join "`r`n"
+            $correct = (Get-Content "$format\formatted\$_" -Encoding UTF8) -join "`r`n"
             $correct.CompareTo($pretty_json) | Should-Be 0
+        }
+        It 'keeps a line break escaped in a value the parser cannot split' {
+            $pretty_json = [ordered]@{ notes = "first`nsecond`tthird" } | ConvertToPrettyJson
+
+            [regex]::IsMatch($pretty_json, '"notes": "first\\nsecond\\tthird"') | Should-BeTrue
         }
     }
 }
