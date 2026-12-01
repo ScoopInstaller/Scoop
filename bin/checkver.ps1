@@ -193,7 +193,7 @@ $Queue | ForEach-Object {
         $url = $inputGithubUrl.TrimEnd('/')
         if ($prerelease) {
             # the release date and commit a dated version needs come only from the API payload
-            $url = if ($url -like 'https://api.github.com*') { $url -replace '/releases/latest$', '/releases' } else { "$repoApi/releases?per_page=100" }
+            $url = if ($url -like 'https://api.github.com*') { $url -replace '/releases/latest$', '/releases' } else { "$repoApi/releases" }
         } elseif ($url -notlike 'https://api.github.com*') {
             $url = "$url/releases/latest"
         }
@@ -367,6 +367,13 @@ while ($in_progress -gt 0) {
             try {
                 # -ForEach over the parsed list: PowerShell 5.1 hands an array back as one item
                 $release = $page | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.prerelease } | Select-Object -First 1
+                $listUrl = $state.url -replace '\?.*$', ''
+                # a channel release can sit past the first page, so walk the rest until one shows up
+                for ($pageNo = 2; $listUrl -match '/releases$' -and !$release; $pageNo++) {
+                    $batch = @(Get-GitHubApiContent "$listUrl`?page=$pageNo" | ConvertFrom-Json | ForEach-Object { $_ })
+                    if (!$batch) { break }
+                    $release = $batch | Where-Object { $_.prerelease } | Select-Object -First 1
+                }
                 if (!$release) {
                     next "no release is marked prerelease at $url"
                     continue
