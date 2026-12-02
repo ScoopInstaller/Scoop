@@ -93,10 +93,22 @@ $apps | ForEach-Object {
     if (report_failed_deps $manifest $app $app_key $failed) { return }
 
     $dir = link_current $dir
-    # unset all potential old env before re-adding
-    env_rm_path $manifest $dir $persist_dir $global $architecture
-    env_rm $manifest $global $architecture
-    link_app $manifest $dir $original_dir $persist_dir $global $architecture
+    try {
+        # unset all potential old env before re-adding
+        env_rm_path $manifest $dir $persist_dir $global $architecture
+        env_rm $manifest $global $architecture
+        link_app $manifest $dir $original_dir $persist_dir $global $architecture
+    } catch {
+        $failed[$app_key] = $_.Exception.Message
+        error $_.Exception.Message
+        # link_app may have stopped before re-adding the settings removed above
+        try {
+            env_set $manifest $global $architecture
+            env_add_path $manifest $dir $persist_dir $global $architecture
+        } catch {
+            warn "Failed to restore the environment settings of '$app': $($_.Exception.Message)"
+        }
+    }
 }
 
 $failed_count = show_failed_apps $failed 'reset'
