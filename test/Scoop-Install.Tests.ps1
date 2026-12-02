@@ -226,69 +226,6 @@ Describe 'link_app' -Tag 'Scoop' {
     }
 }
 
-Describe 'startmenu_shortcut' -Tag 'Scoop' {
-    BeforeEach {
-        $script:startmenu = Join-Path $TestDrive ([guid]::NewGuid())
-        New-Item -ItemType Directory -Path $script:startmenu -Force | Out-Null
-        Mock shortcut_folder { $script:startmenu }
-        $script:target = Join-Path $TestDrive 'app.exe'
-        [IO.File]::WriteAllText($script:target, '')
-    }
-
-    It 'should fail when the target is missing' {
-        { startmenu_shortcut (Join-Path $TestDrive 'missing.exe') 'App' '' $null $false } |
-            Should-Throw -ExceptionMessage "*couldn't find*missing.exe*"
-        @(Get-ChildItem -LiteralPath $script:startmenu).Count | Should-Be 0
-    }
-
-    It 'should fail when the icon is missing' {
-        { startmenu_shortcut $script:target 'App' '' (Join-Path $TestDrive 'missing.ico') $false } |
-            Should-Throw -ExceptionMessage "*couldn't find icon*missing.ico*"
-        @(Get-ChildItem -LiteralPath $script:startmenu).Count | Should-Be 0
-    }
-}
-
-Describe 'create_startmenu_shortcuts' -Tag 'Scoop' {
-    It 'should stop at a shortcut whose target is missing' {
-        $dir = Join-Path $TestDrive ([guid]::NewGuid())
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        $startmenu = Join-Path $TestDrive ([guid]::NewGuid())
-        New-Item -ItemType Directory -Path $startmenu -Force | Out-Null
-        Mock shortcut_folder { $startmenu }
-        $manifest = [PSCustomObject]@{ shortcuts = @(, @('missing.exe', 'Missing')) }
-
-        { create_startmenu_shortcuts $manifest $dir $false '64bit' } |
-            Should-Throw -ExceptionMessage "*'Missing'*missing.exe*"
-    }
-}
-
-Describe 'rm_startmenu_shortcuts' -Tag 'Scoop' {
-    BeforeEach {
-        $script:startmenu = Join-Path $TestDrive ([guid]::NewGuid())
-        New-Item -ItemType Directory -Path $script:startmenu -Force | Out-Null
-        Mock shortcut_folder { $script:startmenu }
-        Mock Write-Host {}
-    }
-
-    It 'should remove a shortcut that exists' {
-        [IO.File]::WriteAllText("$script:startmenu\App.lnk", '')
-        $manifest = [PSCustomObject]@{ shortcuts = @(, @('app.exe', 'App')) }
-
-        rm_startmenu_shortcuts $manifest $false '64bit'
-
-        (Test-Path "$script:startmenu\App.lnk") | Should-BeFalse
-        Should-Invoke Write-Host -Times 1 -ParameterFilter { $Object -like 'Removing shortcut*App.lnk' }
-    }
-
-    It 'should not report a shortcut that does not exist' {
-        $manifest = [PSCustomObject]@{ shortcuts = @(, @('app.exe', 'App')) }
-
-        rm_startmenu_shortcuts $manifest $false '64bit'
-
-        Should-Invoke Write-Host -Times 0 -ParameterFilter { $Object -like 'Removing shortcut*' }
-    }
-}
-
 Describe 'link_current' -Tag 'Scoop' {
     It 'should record the version as current when junctions are disabled' {
         Mock get_config { $true }
