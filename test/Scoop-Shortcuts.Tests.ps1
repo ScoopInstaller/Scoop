@@ -54,12 +54,14 @@ Describe 'shortcuts' -Tag 'Scoop' {
             Should-Invoke Write-Host -Times 1 -ParameterFilter { $Object -like 'Removing shortcut*App.lnk' }
         }
 
-        It 'should not report a shortcut that does not exist' {
-            $manifest = [PSCustomObject]@{ shortcuts = @(, @('app.exe', 'App')) }
+        It 'should remove a shortcut whose name has wildcard characters' {
+            $shortcut = Join-Path $startmenu 'App [1].lnk'
+            [IO.File]::WriteAllText($shortcut, '')
+            $manifest = [PSCustomObject]@{ shortcuts = @(, @('app.exe', 'App [1]')) }
 
             rm_startmenu_shortcuts $manifest $false '64bit'
 
-            Should-Invoke Write-Host -Times 0 -ParameterFilter { $Object -like 'Removing shortcut*' }
+            Test-Path -LiteralPath $shortcut | Should-BeFalse
         }
     }
 }
