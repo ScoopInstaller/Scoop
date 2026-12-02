@@ -1076,7 +1076,7 @@ function get_lastupdate_file() {
     # the TEMP marker is the default
     $rootMarker = "$scoopdir\lastupdate"
     if (Test-Path $rootMarker) { return $rootMarker }
-    return "$env:TEMP\scoop_lastupdate"
+    return [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "scoop_lastupdate")
 }
 
 function get_lastupdate() {
