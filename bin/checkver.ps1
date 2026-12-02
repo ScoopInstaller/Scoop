@@ -80,7 +80,7 @@ if ($App -ne '*' -and (Test-Path $App -PathType Leaf)) {
     $files = Get-ChildItem $Dir -Filter (Split-Path $App -Leaf)
 } elseif ($Dir) {
     $Dir = Convert-Path $Dir
-    $files = Get-ChildItem $Dir -Filter "$App.json" -Recurse
+    $files = Get-ManifestFiles $Dir "$App.json"
 } else {
     throw "'-Dir' parameter required if '-App' is not a filepath!"
 }
@@ -127,6 +127,8 @@ $Queue | ForEach-Object {
     $jsonpath = ''
     $xpath = ''
     $replace = ''
+    $prerelease = $false
+    $repoApi = ''
 
     if ($json.checkver.url) {
         $url = $json.checkver.url
@@ -152,6 +154,9 @@ $Queue | ForEach-Object {
     #     "github": "<valid-repository-url-or-repository-api-url>"
     # }
     # ```
+    #
+    # 'github' also takes "<owner>/<repo>". 'prerelease': true reads the newest release marked as
+    # prerelease, dating a channel tag such as 'nightly' and pinning it to its commit.
     if (($json.checkver -eq 'github') -or $json.checkver.github) {
         $githubUrlPattern = '^https://((www\.)?github\.com/[\w.-]+/[\w.-]+/?|api\.github\.com/repos/[\w.-]+/[\w.-]+/.+)$'
 
@@ -160,6 +165,9 @@ $Queue | ForEach-Object {
         if ($json.checkver.github) {
             $inputGithubUrl = $json.checkver.github
             $fieldUsed = 'checkver.github'
+            if ($inputGithubUrl -match '^[\w.-]+/[\w.-]+$') {
+                $inputGithubUrl = "https://github.com/$inputGithubUrl"
+            }
         }
 
         if ($inputGithubUrl -notmatch $githubUrlPattern) {
@@ -167,9 +175,17 @@ $Queue | ForEach-Object {
             return
         }
 
+        $prerelease = $json.checkver.prerelease -and $json.checkver.prerelease -eq 'true'
+
         $url = $inputGithubUrl.TrimEnd('/')
-        if ($url -notlike 'https://api.github.com*') {
-            $url = $url + '/releases/latest'
+        $apiUrl = $url -replace '^https://(?:www\.)?github\.com/', 'https://api.github.com/repos/'
+        # keep only the owner/repo pair: a suffix strip would break on a query or on a repository named 'releases'
+        $repoApi = if ($apiUrl -match '^(https://api\.github\.com/repos/[\w.-]+/[\w.-]+)') { $Matches[1] } else { $apiUrl }
+        if ($prerelease) {
+            # the release date and commit a dated version needs come only from the API payload
+            $url = if ($url -like 'https://api.github.com*') { $url -replace '/releases/latest$', '/releases' } else { "$repoApi/releases" }
+        } elseif ($url -notlike 'https://api.github.com*') {
+            $url = "$url/releases/latest"
         }
 
         if ($GitHubToken) {
@@ -177,17 +193,20 @@ $Queue | ForEach-Object {
             $wc.Headers.Add('Authorization', "token $GitHubToken")
         }
 
+        # a prerelease tag carries letters ('1.2.3-beta1', '1.24.3b'), a stable one only digits
+        $versionPattern = if ($prerelease) { '\d[\w.+-]*' } else { '[\d.-]+' }
+
         if ($url -like 'https://api.github.com*') {
             # Default jsonpath/regex in GitHub API mode
-            if (-not $json.checkver.script) {
+            if (-not $jsonpath -and -not $json.checkver.script -and -not $prerelease) {
                 $jsonpath = '$.tag_name'
             }
             if (-not $regex) {
-                $regex = '(?:v|V)?([\d.-]+)'
+                $regex = "(?:v|V)?($versionPattern)"
             }
         } elseif (-not $regex) {
             # Default regex in GitHub HTML mode
-            $regex = '/releases/tag/(?:v|V)?([\d.-]+)'
+            $regex = "/releases/tag/(?:v|V)?($versionPattern)"
         }
     }
 
@@ -248,15 +267,17 @@ $Queue | ForEach-Object {
     $url = substitute $url $substitutions
 
     $state = New-Object psobject @{
-        app      = $name
-        file     = $file
-        url      = $url
-        regex    = $regex
-        json     = $json
-        jsonpath = $jsonpath
-        xpath    = $xpath
-        reverse  = $reverse
-        replace  = $replace
+        app        = $name
+        file       = $file
+        url        = $url
+        regex      = $regex
+        json       = $json
+        jsonpath   = $jsonpath
+        xpath      = $xpath
+        prerelease = $prerelease
+        repoApi    = $repoApi
+        reverse    = $reverse
+        replace    = $replace
     }
 
     get_config PRIVATE_HOSTS | Where-Object { $_ -ne $null -and $url -match $_.match } | ForEach-Object {
@@ -319,13 +340,7 @@ while ($in_progress -gt 0) {
         $source = $url
 
         if ($url -and !$err) {
-            $ms = New-Object System.IO.MemoryStream
-            $ms.Write($result, 0, $result.Length)
-            $ms.Seek(0, 0) | Out-Null
-            if ($result[0] -eq 0x1F -and $result[1] -eq 0x8B) {
-                $ms = New-Object System.IO.Compression.GZipStream($ms, [System.IO.Compression.CompressionMode]::Decompress)
-            }
-            $page = (New-Object System.IO.StreamReader($ms, (Get-Encoding $wc))).ReadToEnd()
+            $page = Get-TextFromBytes $result $wc
         }
 
         if ($script) {
@@ -336,6 +351,41 @@ while ($in_progress -gt 0) {
         if ($null -eq $page) {
             next "couldn't retrieve content from $source"
             continue
+        }
+
+        if ($state.prerelease -and -not $script -and -not $jsonpath) {
+            try {
+                # -ForEach over the parsed list: PowerShell 5.1 hands an array back as one item
+                $release = $page | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.prerelease } | Select-Object -First 1
+                # a channel release can sit past the first page, so keep the caller's page size and walk on
+                $base = $state.url -replace '\?.*$', ''
+                $query = if ($state.url -match '\?(?<query>.*)$') { $Matches.query } else { '' }
+                $params = @($query -split '&' | Where-Object { $_ -and $_ -notmatch '^page=' })
+                $nextPage = if ($query -match '(?:^|&)page=(?<page>\d+)') { [int]$Matches.page + 1 } else { 2 }
+                for ($pageNo = $nextPage; $base -match '/releases$' -and !$release; $pageNo++) {
+                    $pageQuery = (@($params) + "page=$pageNo") -join '&'
+                    $batch = @(Get-GitHubApiContent "$base`?$pageQuery" | ConvertFrom-Json | ForEach-Object { $_ })
+                    if (!$batch) { break }
+                    $release = $batch | Where-Object { $_.prerelease } | Select-Object -First 1
+                }
+                if (!$release) {
+                    next "no release is marked prerelease at $url"
+                    continue
+                }
+                $page = [string]$release.tag_name
+                if ($page -notmatch '^[vV]?\d') {
+                    $commit = [string]$release.target_commitish
+                    if ($commit -notmatch '^[0-9a-fA-F]{7,40}$') {
+                        # the tag names the built commit; a branch name would follow later commits
+                        $commit = (Get-GitHubApiContent "$($state.repoApi)/commits/$([Uri]::EscapeDataString([string]$release.tag_name))" | ConvertFrom-Json).sha
+                    }
+                    $date = ($release.updated_at -as [datetime]).ToUniversalTime().ToString('yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture)
+                    $page = if ($commit.Length -ge 7) { "$date-$($commit.Substring(0, 7).ToLowerInvariant())" } else { $date }
+                }
+            } catch {
+                next "couldn't read the prereleases at $url`: $($_.Exception.Message)"
+                continue
+            }
         }
 
         if ($jsonpath) {
@@ -429,7 +479,7 @@ while ($in_progress -gt 0) {
 
     Write-Host $ver -ForegroundColor DarkRed -NoNewline
     Write-Host " (scoop version is $expected_ver)" -NoNewline
-    $update_available = (Compare-Version -ReferenceVersion $ver -DifferenceVersion $expected_ver) -ne 0
+    $update_available = ([Scoop.VersionComparer]::Compare($ver, $expected_ver, (Get-UpdateNightlySetting))) -ne 0
 
     if ($json.autoupdate -and $update_available) {
         Write-Host ' autoupdate available' -ForegroundColor Cyan

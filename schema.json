@@ -290,8 +290,20 @@
                     "additionalProperties": false,
                     "properties": {
                         "github": {
-                            "format": "uri",
-                            "type": "string"
+                            "anyOf": [
+                                {
+                                    "format": "uri",
+                                    "type": "string"
+                                },
+                                {
+                                    "pattern": "^[\\w.-]+/[\\w.-]+$",
+                                    "type": "string"
+                                }
+                            ]
+                        },
+                        "prerelease": {
+                            "description": "Check the newest release marked as prerelease",
+                            "type": "boolean"
                         },
                         "re": {
                             "format": "regex",
