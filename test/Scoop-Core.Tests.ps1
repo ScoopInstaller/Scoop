@@ -671,6 +671,7 @@ Describe 'app_status of a renamed app' -Tag 'Scoop' {
 
 Describe 'lastupdate' -Tag 'Scoop', 'Windows' {
     BeforeAll {
+        $origTmp = $env:TMP
         $origTemp = $env:TEMP
         $origScoopdir = $scoopdir
         $origConfigFile = $configFile
@@ -681,12 +682,14 @@ Describe 'lastupdate' -Tag 'Scoop', 'Windows' {
         $tempMarkerDir = Join-Path $lastupdateScratch 'temp'
         $configFile = Join-Path $lastupdateScratch 'config.json'
         New-Item -ItemType Directory -Force -Path $scoopdir, $tempMarkerDir | Out-Null
-        # the marker helpers read $env:TEMP at call time
+        # [System.IO.Path]::GetTempPath() reads TMP/TEMP at call time, TMP wins on Windows
+        $env:TMP = $tempMarkerDir
         $env:TEMP = $tempMarkerDir
     }
 
     AfterAll {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $lastupdateScratch
+        $env:TMP = $origTmp
         $env:TEMP = $origTemp
         $scoopdir = $origScoopdir
         $configFile = $origConfigFile
