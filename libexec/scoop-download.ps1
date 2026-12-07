@@ -25,7 +25,7 @@
 . "$PSScriptRoot\..\lib\versions.ps1" # 'Select-CurrentVersion'
 . "$PSScriptRoot\..\lib\manifest.ps1" # 'generate_user_manifest' 'Get-Manifest'
 . "$PSScriptRoot\..\lib\download.ps1"
-. "$PSScriptRoot\..\lib\install.ps1" # 'nightly_version'
+. "$PSScriptRoot\..\lib\install.ps1" # 'nightly_version' 'test_version_chars'
 if (get_config USE_SQLITE_CACHE) {
     . "$PSScriptRoot\..\lib\database.ps1"
 }
@@ -89,8 +89,7 @@ foreach ($curr_app in $apps) {
         $download_failed = $true
         continue
     }
-    if($version -match '[^\w\.\-\+_]') {
-        error "Manifest version has unsupported character '$($matches[0])'."
+    if(!(test_version_chars $version)) {
         $download_failed = $true
         continue
     }
@@ -111,7 +110,10 @@ foreach ($curr_app in $apps) {
     $dl_failure = $false
 
     if(Test-Aria2Enabled) {
-        Invoke-CachedAria2Download $app $version $manifest $architecture $cachedir $manifest.cookie $use_cache $curr_check_hash
+        if (!(Invoke-CachedAria2Download $app $version $manifest $architecture $cachedir $manifest.cookie $use_cache $curr_check_hash)) {
+            $download_failed = $true
+            continue
+        }
     } else {
         foreach($url in script:url $manifest $architecture) {
             try {
