@@ -565,6 +565,50 @@ Describe 'persist_def' -Tag 'Scoop' {
     }
 }
 
+Describe 'install_app during Update, no suggests' -Tag 'Scoop' {
+    BeforeAll {
+        . "$PSScriptRoot\..\lib\json.ps1" # 'ConvertToPrettyJson'
+    }
+    BeforeEach {
+        Mock Get-Manifest { 'app', [PSCustomObject]@{ version = '1.0'; suggest = [PSCustomObject]@{ 'feature' = @('other') } }, 'main', $null }
+        Mock Get-SupportedArchitecture { '64bit' }
+        Mock Read-Host { 'y' }
+        # the install steps, so that it gets as far as collecting the suggestions;
+        # 'prepare_app' wipes the version directory, so it must never reach the real '$SCOOP'
+        $appDir = "$TestDrive\app\1.0"
+        New-Item -ItemType Directory -Path $appDir -Force | Out-Null
+        Mock prepare_app { [PSCustomObject]@{ dir = "$TestDrive\app\1.0"; fname = 'app.zip' } }
+        Mock Invoke-HookScript {}
+        Mock Invoke-Installer { $true }
+        Mock ensure_install_dir_not_in_path {}
+        Mock link_current { $versiondir }
+        Mock link_app {}
+        Mock save_installed_manifest {}
+        Mock save_install_info {}
+        Mock success {}
+        Mock show_notes {}
+        $suggested = @{}
+        $failed = @{}
+    }
+
+    It 'neither asks nor suggests with -Updating' {
+        install_app 'app' '64bit' $false $suggested $failed -Updating 6>$null | Out-Null
+        Should-Invoke Read-Host -Times 0 -Exactly
+        $failed.Keys | Should-BeCollection -Count 0
+        Should-Invoke success -Times 1 -Exactly
+        $suggested.Keys | Should-BeCollection -Count 0
+    }
+
+    It 'install_version does not suggest with -Updating' {
+        # 'update_app' calls it directly, so the switch must not depend on the caller's scope
+        $manifest = [PSCustomObject]@{ version = '1.0'; suggest = [PSCustomObject]@{ 'feature' = @('other') } }
+        install_version 'app' $manifest '1.0' '64bit' $false 'main' $null $suggested $failed $appDir 'app.zip' -Updating 6>$null | Out-Null
+        $failed.Keys | Should-BeCollection -Count 0
+        Should-Invoke success -Times 1 -Exactly
+        $suggested.Keys | Should-BeCollection -Count 0
+    }
+}
+
 Describe 'update_app' -Tag 'Scoop' {
     BeforeAll {
         . "$PSScriptRoot\..\lib\versions.ps1" # 'Select-CurrentVersion'
