@@ -74,6 +74,7 @@ param(
 . "$PSScriptRoot\..\lib\json.ps1"
 . "$PSScriptRoot\..\lib\versions.ps1"
 . "$PSScriptRoot\..\lib\download.ps1"
+. "$PSScriptRoot\..\lib\install.ps1" # 'test_version_chars'
 
 if ($App -ne '*' -and (Test-Path $App -PathType Leaf)) {
     $Dir = Split-Path $App
@@ -414,6 +415,12 @@ while ($in_progress -gt 0) {
             next "couldn't find new version in $source"
             continue
         }
+    }
+
+    # Don't let an invalid version reach the manifest
+    if (!(test_version_chars $ver)) {
+        next "invalid version '$ver'"
+        continue
     }
 
     # Skip actual only if versions are same and there is no -f

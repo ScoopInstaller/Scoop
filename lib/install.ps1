@@ -5,6 +5,14 @@ function nightly_version($quiet = $false) {
     return "nightly-$(Get-Date -Format 'yyyyMMdd')"
 }
 
+function test_version_chars($version) {
+    # keep the regex semantically synced with the one in schema.json
+    if ($version -match '^[A-Za-z0-9_.+\-]+\z') {
+        return $true
+    }
+    return $false
+}
+
 function install_app($app, $architecture, $global, $suggested, $use_cache = $true, $check_hash = $true) {
     $app, $manifest, $bucket, $url = Get-Manifest $app
 
@@ -14,8 +22,8 @@ function install_app($app, $architecture, $global, $suggested, $use_cache = $tru
 
     $version = $manifest.version
     if (!$version) { abort "Manifest doesn't specify a version." }
-    if ($version -match '[^\w\.\-\+_]') {
-        abort "Manifest version has unsupported character '$($matches[0])'."
+    if (!(test_version_chars $version)) {
+        abort "Manifest version '$version' is invalid."
     }
 
     $is_nightly = $version -eq 'nightly'

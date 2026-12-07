@@ -25,7 +25,7 @@
 . "$PSScriptRoot\..\lib\versions.ps1" # 'Select-CurrentVersion'
 . "$PSScriptRoot\..\lib\manifest.ps1" # 'generate_user_manifest' 'Get-Manifest'
 . "$PSScriptRoot\..\lib\download.ps1"
-. "$PSScriptRoot\..\lib\install.ps1" # 'nightly_version'
+. "$PSScriptRoot\..\lib\install.ps1" # 'nightly_version' 'test_version_chars'
 if (get_config USE_SQLITE_CACHE) {
     . "$PSScriptRoot\..\lib\database.ps1"
 }
@@ -89,8 +89,8 @@ foreach ($curr_app in $apps) {
         $download_failed = $true
         continue
     }
-    if($version -match '[^\w\.\-\+_]') {
-        error "Manifest version has unsupported character '$($matches[0])'."
+    if(!(test_version_chars $version)) {
+        error "Manifest version '$version' is invalid."
         $download_failed = $true
         continue
     }
