@@ -43,6 +43,7 @@
 - **update:** Extract the new version before removing the old one ([#6839](https://github.com/ScoopInstaller/Scoop/issues/6839))
 - **update:** Restore the old version when an update fails ([#6810](https://github.com/ScoopInstaller/Scoop/issues/6810))
 - **update:** Run `pre_uninstall` before the running process check ([#6841](https://github.com/ScoopInstaller/Scoop/issues/6841))
+- **checkver:** Reject invalid versions before manifest update ([#6864](https://github.com/ScoopInstaller/Scoop/issues/6864))
 
 ### Code Refactoring
 
