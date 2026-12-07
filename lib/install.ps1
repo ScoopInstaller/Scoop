@@ -23,7 +23,7 @@ function failed_deps($manifest, $failed) {
 
 function test_version_chars($version) {
     # keep the regex semantically synced with the one in schema.json
-    if ($version -match '^[A-Za-z0-9_.+\-]+$') {
+    if ($version -match '^[A-Za-z0-9_.+\-]+\z') {
         return $true
     }
     error "Manifest version has unsupported character '$version'."
