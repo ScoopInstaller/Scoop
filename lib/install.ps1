@@ -22,11 +22,12 @@ function failed_deps($manifest, $failed) {
 }
 
 function test_version_chars($version) {
-    if ($version -match '[^\w\.\-\+_]') {
-        error "Manifest version has unsupported character '$($matches[0])'."
-        return $false
+    # keep the regex semantically synced with the one in schema.json
+    if ($version -match '^[A-Za-z0-9_.+\-]+\z') {
+        return $true
     }
-    return $true
+    error "Manifest version has unsupported character '$version'."
+    return $false
 }
 
 function report_failed_deps($manifest, $app, $app_key, $failed) {
