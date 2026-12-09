@@ -607,6 +607,23 @@ Describe 'New-ShimFromManifest' -Tag 'Scoop', 'Windows' {
         Test-Path -LiteralPath "$shimdir\br[a]cket.exe" | Should-Be $true
     }
 
+    It 'writes the env lines in the order the manifest declares them' {
+        [IO.File]::WriteAllText("$working_dir\env-host.exe", 'not a real binary')
+        $manifest = @{
+            bin     = @('env-host.exe')
+            env_set = [pscustomobject]@{ 'env?:A_FIRST' = '1'; 'env!:B_SECOND' = '2' }
+        }
+
+        New-ShimFromManifest $manifest $working_dir $false '64bit'
+
+        # sorting these keys puts 'env!:' before 'env?:', so this fails if the lines follow a sort
+        @(Get-Content -LiteralPath "$shimdir\env-host.shim" -Encoding UTF8) | Should-BeCollection @(
+            "path = `"$working_dir\env-host.exe`"",
+            'env?:A_FIRST = 1',
+            'env!:B_SECOND = 2'
+        )
+    }
+
     It 'writes only the env lines the body can read' {
         [IO.File]::WriteAllText("$working_dir\env-host.exe", 'not a real binary')
         $manifest = @{

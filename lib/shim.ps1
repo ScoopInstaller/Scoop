@@ -587,13 +587,14 @@ function Get-ShimEnvSet($Manifest, $Arch, $dir, $persist_dir, $Version = $null, 
     $env_set = arch_specific 'env_set' $Manifest $Arch
     if ($null -eq $Version) { $Version = $Manifest.version }
     if (!$env_set) { return }
-    $entries = @($env_set | Get-Member -MemberType NoteProperty | ForEach-Object {
+    # declaration order, which is the order the lines apply in
+    $entries = @($env_set.PSObject.Properties | ForEach-Object {
             $env_key = Split-ShimEnvKey $_.Name
             [pscustomobject]@{
                 Prefix     = $env_key.Prefix
                 Name       = $env_key.Name
                 Value      = $null
-                Raw        = $env_set.$($_.Name)
+                Raw        = $_.Value
                 ShimScoped = $env_key.ShimScoped
                 Feature    = $env_key.Feature
             }
