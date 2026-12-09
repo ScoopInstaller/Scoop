@@ -74,6 +74,43 @@ Describe 'New-DownloadRequest Authorization header' -Tag 'Scoop' {
     }
 }
 
+Describe 'Test-DownloadAuthorization' -Tag 'Scoop' {
+    BeforeEach {
+        Mock get_config { }
+    }
+
+    It 'is false for an anonymous download' {
+        Mock Get-GitHubToken { }
+        Test-DownloadAuthorization 'https://example.com/app.zip' | Should-BeFalse
+    }
+
+    It 'is false for a GitHub API download without a token' {
+        Mock Get-GitHubToken { }
+        Test-DownloadAuthorization 'https://api.github.com/repos/example/example/releases/assets/1' | Should-BeFalse
+    }
+
+    It 'is true for a GitHub API download with a token' {
+        Mock Get-GitHubToken { 'fake-token' }
+        Test-DownloadAuthorization 'https://api.github.com/repos/example/example/releases/assets/1' | Should-BeTrue
+    }
+
+    It 'is true when a private host sends an Authorization header' {
+        Mock Get-GitHubToken { }
+        Mock get_config {
+            @([PSCustomObject]@{ match = 'example\.com'; Headers = 'Authorization = Bearer fake' })
+        }
+        Test-DownloadAuthorization 'https://example.com/app.zip' | Should-BeTrue
+    }
+
+    It 'is false when a private host sends other headers' {
+        Mock Get-GitHubToken { }
+        Mock get_config {
+            @([PSCustomObject]@{ match = 'example\.com'; Headers = 'X-Custom = value' })
+        }
+        Test-DownloadAuthorization 'https://example.com/app.zip' | Should-BeFalse
+    }
+}
+
 Describe 'download_json' -Tag 'Scoop' {
     BeforeAll {
         Mock Get-GitHubToken { 'fake-token' }
