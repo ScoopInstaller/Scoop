@@ -3,7 +3,8 @@ BeforeAll {
     . "$PSScriptRoot\..\lib\core.ps1"
     . "$PSScriptRoot\..\lib\system.ps1"
     . "$PSScriptRoot\..\lib\shim.ps1"
-    . "$PSScriptRoot\..\lib\manifest.ps1" # 'arch_specific'
+    . "$PSScriptRoot\..\lib\manifest.ps1" # 'arch_specific', 'install_info'
+    . "$PSScriptRoot\..\lib\versions.ps1" # 'Select-CurrentVersion'
 
     Mock shimdir { "$TestDrive\shims" }
     Mock Add-Path {}
@@ -164,8 +165,7 @@ Describe 'Read-ShimFile' -Tag 'Scoop' {
             'env:FOO = ""bar""',
             'BAR = baz',
             'env!:PATH = %PATH%;D:\bin',
-            'env?:QUX = quux',
-            'ENV?:MIXED = mixed'
+            'env?:QUX = quux'
         )
         [IO.File]::WriteAllText($shimPath, ($lines -join "`n"), (New-Object Text.UTF8Encoding($true)))
 
@@ -175,9 +175,9 @@ Describe 'Read-ShimFile' -Tag 'Scoop' {
         $shim.Arguments | Should-BeCollection @('--one', '"--two three"')
         $shim.Cwd | Should-Be 'D:\work'
         $shim.Elevate | Should-BeTrue
-        $shim.Env.Name | Should-BeCollection @('FOO', 'BAR', 'PATH', 'QUX', 'MIXED')
+        $shim.Env.Name | Should-BeCollection @('FOO', 'BAR', 'PATH', 'QUX')
         $shim.Env[0].Value | Should-Be '""bar""'
-        $shim.Env.Prefix | Should-BeCollection @('env:', '', 'env!:', 'env?:', 'env?:')
+        $shim.Env.Prefix | Should-BeCollection @('env:', '', 'env!:', 'env?:')
         $shim.Env[2].Value | Should-Be '%PATH%;D:\bin'
         $shim.Diagnostics | Should-BeCollection -Count 0
     }
@@ -387,6 +387,50 @@ Describe 'Update-ShimInstance' -Tag 'Scoop', 'Windows' {
         Get-PESubsystem "$shimdir\shim-test.exe" | Should-Be 2
     }
 
+    It 'names the app whose lines a body without env support would lose' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.4.0'; Features = @('expand', 'dp0') } }
+        Mock appsdir { $working_dir }
+        Mock warn {}
+        $content = "path = `"$working_dir\stale-app\stale-app.exe`"`r`nenv?:SCOOP_STALE = x`r`nenv!:APP_QUOTED = `"C:\app`"`r`n"
+        [IO.File]::WriteAllText("$shimdir\shim-test.shim", $content)
+
+        Update-ShimInstance -Instance 'shim-test' -Global $false 6>$null
+
+        # the description stays as it is: the reset writes the variable, not this
+        Get-Content -LiteralPath "$shimdir\shim-test.shim" -Raw | Should-Be $content
+        Should-Invoke -CommandName warn -Times 1 -ParameterFilter { $msg -like "*'stale-app'*reset*" }
+
+        # a body with every feature has nothing to report
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        Update-ShimInstance -Instance 'shim-test' -Global $false 6>$null
+
+        Should-Invoke -CommandName warn -Times 1
+
+        # a body that reads the prefix but cannot expand the value reports that line as well
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force') } }
+        [IO.File]::WriteAllText("$shimdir\shim-test.shim", "path = `"$working_dir\stale-app\stale-app.exe`"`r`nenv?:SCOOP_STALE = %TEMP%\x`r`n")
+        Update-ShimInstance -Instance 'shim-test' -Global $false 6>$null
+
+        Should-Invoke -CommandName warn -Times 2 -ParameterFilter { $msg -like "*'stale-app'*reset*" }
+
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand') } }
+        [IO.File]::WriteAllText("$shimdir\shim-test.shim", "path = `"$working_dir\stale-app\stale-app.exe`"`r`nenv?:SCOOP_DP0 = %~dp0data`r`n")
+        Update-ShimInstance -Instance 'shim-test' -Global $false 6>$null
+
+        Should-Invoke -CommandName warn -Times 1 -ParameterFilter { $msg -like "*'%~dp0'*'stale-app'*" -and $msg -like "*'dp0'*`$dir*" -and $msg -notlike '*reset*' }
+    }
+
+    It 'reports bare env lines when the new body lacks env support' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('expand', 'dp0') } }
+        Mock appsdir { $working_dir }
+        Mock warn {}
+        [IO.File]::WriteAllText("$shimdir\shim-test.shim", "path = `"$working_dir\stale-app\stale-app.exe`"`r`nAPP_CONFIG = C:\app`r`n")
+
+        Update-ShimInstance -Instance 'shim-test' -Global $false 6>$null
+
+        Should-Invoke warn -Times 1 -ParameterFilter { $msg -like "*'stale-app'*reset*" }
+    }
+
     It 'migrates the Sysnative target of a saved shim' {
         $saved = "$shimdir\shim-test.shim.old-app"
         [IO.File]::WriteAllText($saved, "$env:SystemRoot\Sysnative\cmd.exe`r`n", (New-Object Text.UTF8Encoding($false)))
@@ -561,6 +605,44 @@ Describe 'New-ShimFromManifest' -Tag 'Scoop', 'Windows' {
         [IO.File]::WriteAllText("$working_dir\br[a]cket.exe", 'not a real binary')
         New-ShimFromManifest @{ bin = @('br[a]cket.exe') } $working_dir $false '64bit'
         Test-Path -LiteralPath "$shimdir\br[a]cket.exe" | Should-Be $true
+    }
+
+    It 'writes the env lines in the order the manifest declares them' {
+        [IO.File]::WriteAllText("$working_dir\env-host.exe", 'not a real binary')
+        $manifest = @{
+            bin     = @('env-host.exe')
+            env_set = [pscustomobject]@{ 'env?:A_FIRST' = '1'; 'env!:B_SECOND' = '2' }
+        }
+
+        New-ShimFromManifest $manifest $working_dir $false '64bit'
+
+        # sorting these keys puts 'env!:' before 'env?:', so this fails if the lines follow a sort
+        @(Get-Content -LiteralPath "$shimdir\env-host.shim" -Encoding UTF8) | Should-BeCollection @(
+            "path = `"$working_dir\env-host.exe`"",
+            'env?:A_FIRST = 1',
+            'env!:B_SECOND = 2'
+        )
+    }
+
+    It 'writes only the env lines the body can read' {
+        [IO.File]::WriteAllText("$working_dir\env-host.exe", 'not a real binary')
+        $manifest = @{
+            bin     = @('env-host.exe')
+            env_set = [pscustomobject]@{ 'env?:SCOOP_SHIM_DIR' = '$dir\bin'; 'env!:SCOOP_SHIM_FORCE' = '%TEMP%'; 'SCOOP_SHIM_PLAIN' = 'x' }
+        }
+
+        New-ShimFromManifest $manifest $working_dir $false '64bit'
+
+        @(Get-Content -LiteralPath "$shimdir\env-host.shim" -Encoding UTF8) | Should-BeCollection @(
+            "path = `"$working_dir\env-host.exe`"",
+            "env?:SCOOP_SHIM_DIR = $working_dir\bin",
+            'env!:SCOOP_SHIM_FORCE = %TEMP%'
+        )
+
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.4.0'; Features = @('expand', 'dp0') } }
+        New-ShimFromManifest $manifest $working_dir $false '64bit'
+
+        @(Get-Content -LiteralPath "$shimdir\env-host.shim" -Encoding UTF8) | Should-BeCollection @("path = `"$working_dir\env-host.exe`"")
     }
 
     AfterEach {

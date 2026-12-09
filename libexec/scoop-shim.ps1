@@ -95,8 +95,17 @@ switch ($SubCommand) {
             $source = Get-ShimFile $shortPath $global
             $commandPath = Get-ShimTarget $source
             if ($commandPath) {
-                if (!$commandArgs -and $source.EndsWith('.shim')) {
-                    $commandArgs = (Read-ShimFile $source).Arguments
+                if ($source.EndsWith('.shim')) {
+                    if (!$commandArgs) {
+                        $commandArgs = (Read-ShimFile $source).Arguments
+                    }
+                    # the alias serves the same app, but a line this body cannot read would reach it as written
+                    $features = @((Get-ShimFeatures (Get-ShimTemplate)).Features)
+                    $sourceEnv = @((Read-ShimFile $source).Env)
+                    $commandEnv = @($sourceEnv | Where-Object { !(Get-ShimEnvUnresolved $_ $features) })
+                    if ($commandEnv.Count -lt $sourceEnv.Count) {
+                        warn "'$shimName' cannot carry every setting of '$shortPath': this shim body lacks a feature they need."
+                    }
                 }
             } else {
                 $exCommand = Get-CommandLiteral $shortPath
@@ -107,7 +116,7 @@ switch ($SubCommand) {
         }
         if ($commandPath -and (Test-Path -LiteralPath $commandPath)) {
             Write-Host "Adding $(if ($global) { 'global' } else { 'local' }) shim $([char]0x1b)[36m$shimName$([char]0x1b)[0m..."
-            New-Shim $commandPath $global $shimName $commandArgs
+            New-Shim $commandPath $global $shimName $commandArgs $commandEnv
         } else {
             error "Command path does not exist: $([char]0x1b)[36m$($other[1])$([char]0x1b)[31m"
             exit 3

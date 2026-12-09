@@ -193,7 +193,7 @@ function Rename-ShimOnConflict($Shim, $Path) {
     warn "Overwriting shim ('$shimname' -> '$filename')$(if ($shim_app) { ' installed from ' + $shim_app })"
 }
 
-function New-Shim($Path, $Global, $Name, $Arg) {
+function New-Shim($Path, $Global, $Name, $Arg, $Env) {
     if (!(Test-Path -LiteralPath $Path)) { abort "Can't shim '$(fname $Path)': couldn't find '$Path'." }
     $abs_shimdir = ensure (shimdir $Global)
     Add-Path -Path $abs_shimdir -Global:$Global
@@ -210,12 +210,14 @@ function New-Shim($Path, $Global, $Name, $Arg) {
     if ($Path -match '\.(exe|com)$') {
         # for programs with no awareness of any shell
         Rename-ShimOnConflict "$shim.shim" $Path
-        Copy-Item -LiteralPath (Get-ShimTemplate) "$shim.exe" -Force
+        $template = Get-ShimTemplate
+        Copy-Item -LiteralPath $template "$shim.exe" -Force
 
         Write-Output "path = `"$resolved_path`"" | Out-UTF8File "$shim.shim"
         $argLines = @($Arg) | Where-Object { $_ } | ForEach-Object { "args = $_" }
-        if ($argLines) {
-            ($argLines -join "`r`n") | Out-UTF8File "$shim.shim" -Append
+        $envLines = @($Env | Where-Object { $_ } | ForEach-Object { '{0}{1} = {2}' -f $_.Prefix, $_.Name, $_.Value })
+        if ($argLines -or $envLines) {
+            (@($argLines) + @($envLines) -join "`r`n") | Out-UTF8File "$shim.shim" -Append
         }
 
         $target_subsystem = Get-PESubsystem $resolved_path
@@ -455,6 +457,8 @@ function Update-ShimInstance {
         Remove-Item -Force -ErrorAction SilentlyContinue
 
     $skipped = @()
+    $updated = @()
+    $features = @((Get-ShimFeatures $Template).Features)
     $shims | ForEach-Object {
         $name = $_.BaseName
         $dest = "$shimDir\$name.exe"
@@ -475,6 +479,7 @@ function Update-ShimInstance {
                 return
             }
         }
+        $updated += $name
         # saved descriptions are restored later, so they migrate too
         if ($migrate) {
             $files = @(Get-Item -LiteralPath $_.FullName) + @(Get-ChildItem -LiteralPath $shimDir -Filter "$name.shim.*" -File -ErrorAction SilentlyContinue)
@@ -502,6 +507,18 @@ function Update-ShimInstance {
         warn "Skipped $($skipped.Count) shim(s): $($skipped -join ', ')"
         warn "Run 'scoop shim update <shim(s)>' again to retry."
     }
+    # a body with every feature a line can need loses nothing, and only a reset puts a lost variable back
+    $lost = @('env', 'env-force', 'expand', 'dp0') | Where-Object { $features -notcontains $_ }
+    if (!$lost) { return }
+    $stale = @(Get-ShimStaleApp $shimDir $updated $features | Where-Object { $_.App })
+    $dp0Stale = @($stale | Where-Object Dp0 | ForEach-Object App | Select-Object -Unique)
+    $resetStale = @($stale | Where-Object Reset | ForEach-Object App | Select-Object -Unique)
+    if ($dp0Stale) {
+        warn "This body cannot read the '%~dp0' env lines of '$($dp0Stale -join "', '")'. Select a shim body with 'dp0' support or replace '%~dp0' with '`$dir' in the manifest."
+    }
+    if ($resetStale) {
+        warn "This body cannot read the env lines of '$($resetStale -join "', '")'. Run 'scoop reset <app>' to set those variables in the environment."
+    }
 }
 
 # get target, name, arguments for shim
@@ -510,11 +527,271 @@ function Get-ShimDefinition($Item) {
     return $Item, (strip_ext (fname $Item)), $null
 }
 
-function New-ShimFromManifest($Manifest, $Dir, $Global, $Arch) {
+function Expand-ShimEnvValue($Value, $Version, $Dir, $PersistDir, $Known = $null) {
+    # a manifest may name the directories Scoop put something in; nothing here runs an expression it wrote
+    $pattern = '\$\(appdir\s+(?<app>[\w.-]+)(?<scope>\s+\$global)?\s*\)|\$(?:\{(?<braced>dir|persist_dir|version|scoopdir|env:[^}]+)\}|(?<plain>dir|persist_dir|version|scoopdir)\b|(?<env>env:\w+))'
+    $references = [regex]::Matches([string]$Value, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if (!$references.Count) { return $Value }
+
+    $builder = New-Object System.Text.StringBuilder
+    $offset = 0
+    foreach ($reference in $references) {
+        $null = $builder.Append($Value.Substring($offset, $reference.Index - $offset))
+        if ($reference.Groups['app'].Success) {
+            $peer = $reference.Groups['app'].Value
+            if ($reference.Groups['scope'].Success) {
+                # the peer sits beside this app, so '$Dir' already carries the scope
+                $apps = Split-Path (Split-Path $Dir -Parent) -Parent
+                $replacement = if ((Split-Path $apps -Leaf) -eq 'apps') { Join-Path $apps $peer } else { appdir $peer $false }
+            } else {
+                # without '$global' the manifest names the user scope, whichever one this install uses
+                $replacement = appdir $peer $false
+            }
+        } else {
+            $name = if ($reference.Groups['braced'].Success) { $reference.Groups['braced'].Value } elseif ($reference.Groups['plain'].Success) { $reference.Groups['plain'].Value } else { $reference.Groups['env'].Value }
+            $replacement = switch -Regex ($name) {
+                '^dir$' { $Dir; break }
+                '^persist_dir$' { $PersistDir; break }
+                '^version$' { $Version; break }
+                '^scoopdir$' { $scoopdir; break }
+                '^env:' {
+                    $variable = $name.Substring(4)
+                    # a value this manifest declares beats whatever the shell happens to hold
+                    if ($Known -and $Known.ContainsKey($variable)) { $Known[$variable] }
+                    else { [Environment]::GetEnvironmentVariable($variable) }
+                    break
+                }
+            }
+        }
+        if ($null -eq $replacement) { $replacement = '' }
+        $null = $builder.Append([string]$replacement)
+        $offset = $reference.Index + $reference.Length
+    }
+    $null = $builder.Append($Value.Substring($offset))
+    return $builder.ToString()
+}
+
+function Get-ShimEnvReferences($Raw, [switch]$Percent) {
+    # only '%NAME%' is left for the body to expand at run time; the other forms are resolved here
+    $pattern = if ($Percent) { '%([^%]+)%' } else { '(?i)\$\{env:([^}]+)\}|\$env:(\w+)|%([^%]+)%' }
+    $raw = if ($Percent) { [string]$Raw -replace '(?i)%~dp0', '' } else { [string]$Raw }
+    foreach ($reference in [regex]::Matches($raw, $pattern)) {
+        if ($Percent) { $reference.Groups[1].Value }
+        elseif ($reference.Groups[1].Success) { $reference.Groups[1].Value }
+        elseif ($reference.Groups[2].Success) { $reference.Groups[2].Value }
+        else { $reference.Groups[3].Value }
+    }
+}
+
+function Get-ShimEnvSet($Manifest, $Arch, $dir, $persist_dir, $Version = $null, $Global = $false) {
+    $env_set = arch_specific 'env_set' $Manifest $Arch
+    if ($null -eq $Version) { $Version = $Manifest.version }
+    if (!$env_set) { return }
+    # declaration order, which is the order the lines apply in
+    $entries = @($env_set.PSObject.Properties | ForEach-Object {
+            $env_key = Split-ShimEnvKey $_.Name
+            [pscustomobject]@{
+                Prefix     = $env_key.Prefix
+                Name       = $env_key.Name
+                Value      = $null
+                Raw        = $_.Value
+                ShimScoped = $env_key.ShimScoped
+                Feature    = $env_key.Feature
+            }
+        })
+    # resolved from the manifest's own declarations in dependency order, so what a value reads never depends on what the shell holds
+    $known = @{}
+    foreach ($entry in @(Get-ShimEnvOrder $entries)) {
+        $entry.Value = Expand-ShimEnvValue $entry.Raw $Version $dir $persist_dir $known
+        $known[$entry.Name] = Get-ShimEnvApplied $entry $Global
+    }
+    return $entries
+}
+
+# a default yields to a value that is already there
+function Get-ShimEnvApplied($Entry, $Global) {
+    $stored = if ($Entry.Prefix -eq 'env?:') { Get-ShimEnvStored $Entry.Name $Global }
+    if ($stored) { $stored } else { $Entry.Value }
+}
+
+# the value that already holds this name, if one does; the user scope wins over the machine one, as it does for the app
+function Get-ShimEnvStored($Name, $Global) {
+    $stored = @(if ($Global) {
+            Get-EnvVar -Name $Name -Global:$true
+        } else {
+            Get-EnvVar -Name $Name -Global:$false
+            Get-EnvVar -Name $Name -Global:$true
+            [Environment]::GetEnvironmentVariable($Name)
+        }) | Where-Object { $_ }
+    return $stored | Select-Object -First 1
+}
+
+# the body expands '%VAR%' and then strips wrapping quotes, so a value that renders quoted does not survive there
+function Test-ShimEnvRendersQuoted($Entry, $Known) {
+    $rendered = [string]$Entry.Value
+    # bounded, so two names that point at each other cannot keep expanding
+    for ($pass = 0; $pass -lt 4 -and $rendered -match '%[^%]+%'; $pass++) {
+        $before = $rendered
+        $rendered = [regex]::Replace($before, '(?i)%([^%]+)%', {
+                param($match)
+                $name = $match.Groups[1].Value
+                if ($Known.ContainsKey($name)) { $Known[$name] } else { [Environment]::GetEnvironmentVariable($name) }
+            })
+        if ($rendered -eq $before) { break }
+    }
+    return $rendered -match '^"[\s\S]*"$'
+}
+
+# a shim reads its '.shim' file only when the body drives it; any other form gets a wrapper script that reads none
+function Test-ShimCarriesEnv($Bins) {
+    if (!$Bins) { return $false }
+    foreach ($bin in $Bins) {
+        if ((Get-ShimDefinition $bin)[0] -notmatch '\.(exe|com)$') { return $false }
+    }
+    return $true
+}
+
+# $null when the body reads the line as written, otherwise why it cannot
+function Get-ShimEnvUnresolved($Entry, $Features) {
+    $feature = if ($Entry.Feature) { $Entry.Feature } else { 'env' }
+    if ($Features -notcontains $feature) { return "the shim body cannot read '$feature' lines" }
+    # '%~dp0' and '%VAR%' are the body's to resolve, and each needs its own feature
+    if ($Entry.Value -match '%~dp0' -and $Features -notcontains 'dp0') { return "the shim body cannot resolve '%~dp0'" }
+    # two markers read as one '%VAR%' reference, so they go before that test
+    if (($Entry.Value -replace '(?i)%~dp0', '') -match '%[^%]+%' -and $Features -notcontains 'expand') { return "the shim body cannot expand '%VAR%'" }
+    return $null
+}
+
+function Get-ShimEnvOrder($Entries, [switch]$DependentsFirst) {
+    $pending = @($Entries)
+    $ordered = @()
+    while ($pending) {
+        $pendingNames = @($pending | ForEach-Object { $_.Name })
+        $ready = @(foreach ($entry in $pending) {
+                $dependencies = @(Get-ShimEnvReferences $entry.Raw | Where-Object { $_ -ne $entry.Name -and $_ -in $pendingNames })
+                if (!$dependencies) { $entry }
+            })
+        if (!$ready) {
+            warn "Circular env_set references: $(@($pending.Name) -join ', ')."
+            $ordered += $pending
+            break
+        }
+        $ordered += $ready
+        $readyNames = @($ready | ForEach-Object { $_.Name })
+        $pending = @($pending | Where-Object { $_.Name -notin $readyNames })
+    }
+    if ($DependentsFirst) { [array]::Reverse($ordered) }
+    return $ordered
+}
+
+function Get-ShimEnvSplit($Manifest, $Arch, $dir, $persist_dir, $Version = $null, $Global = $false) {
+    $entries = @(Get-ShimEnvSet $Manifest $Arch $dir $persist_dir $Version $Global)
+    $shim = @()
+    $env = @()
+    if ($entries) {
+        $features = @((Get-ShimFeatures (Get-ShimTemplate)).Features)
+        $bins = @(arch_specific 'bin' $Manifest $Arch | Where-Object { $_ })
+        $carries = Test-ShimCarriesEnv $bins
+        # only a '%VAR%' the body expands at run time needs its target in the environment
+        $referenced = @(foreach ($entry in $entries) {
+                Get-ShimEnvReferences $entry.Raw -Percent | Where-Object { $_ -ne $entry.Name }
+            })
+        $dp0Names = @($entries | Where-Object { $_.Value -match '%~dp0' } | ForEach-Object { $_.Name })
+        $dp0Dependencies = @(foreach ($entry in $entries) {
+                Get-ShimEnvReferences $entry.Raw | Where-Object { $_ -ne $entry.Name -and $_ -in $dp0Names } | ForEach-Object { "$($entry.Name) -> $_" }
+            })
+        if ($dp0Dependencies) {
+            abort "env_set cannot reference a shim-only '%~dp0' value: $($dp0Dependencies -join ', '). Use a literal '`$dir' path instead."
+        }
+
+        $effective = @{}
+        foreach ($entry in $entries) { $effective[$entry.Name] = Get-ShimEnvApplied $entry $Global }
+        $unsafeNames = @($entries | Where-Object { $_.Value -match '[\r\n"]' -or ($_.Value -and $_.Value -ne $_.Value.Trim()) -or (Test-ShimEnvRendersQuoted $_ $effective) } | ForEach-Object { $_.Name })
+        foreach ($entry in $entries) {
+            $unresolved = if ($entry.Feature) { Get-ShimEnvUnresolved $entry $features }
+            $fallback = if (!$entry.Feature) { 'it carries no shim prefix' }
+            elseif (!$carries) { 'no bin of this manifest runs through a shim' }
+            elseif ($unresolved) { $unresolved }
+            elseif ($entry.Name -in $referenced) { 'another entry reads its value first' }
+            elseif ($entry.Name -in $unsafeNames) { 'a shim line cannot carry its value' }
+            if ($fallback) {
+                $env += ($entry | Add-Member -NotePropertyName Fallback -NotePropertyValue $fallback -PassThru)
+            } else {
+                $shim += $entry
+            }
+        }
+        $env = @(Get-ShimEnvOrder $env)
+    }
+    [pscustomobject]@{ Shim = $shim; Env = $env }
+}
+
+function Get-ShimStaleApp($ShimDir, $Names, $Features) {
+    foreach ($name in $Names) {
+        $files = @("$ShimDir\$name.shim") + @(Get-ChildItem -LiteralPath $ShimDir -Filter "$name.shim.*" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+        foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath $file)) { continue }
+            $unread = @((Read-ShimFile $file).Env | Where-Object { Get-ShimEnvUnresolved $_ $Features })
+            if ($unread) {
+                [pscustomobject]@{
+                    App   = Get-AppNameFromShim $file
+                    Dp0   = [bool]($unread | Where-Object { $_.Value -match '%~dp0' })
+                    Reset = [bool]($unread | Where-Object { $_.Value -notmatch '%~dp0' })
+                }
+            }
+        }
+    }
+}
+
+# a '%~dp0' value names a directory only a shim resolves, so the environment cannot hold it
+function Test-ShimEnvWritable($Entry) {
+    return $Entry.Value -notmatch '%~dp0'
+}
+
+function Set-ShimEnvEntry($Entry, $Global) {
+    $name = $Entry.Name
+    if (!(Test-ShimEnvWritable $Entry)) {
+        $why = if ($Entry.Fallback) { $Entry.Fallback } else { "its value uses '%~dp0', which only a shim can resolve" }
+        warn "'$name' stays out of the environment: $why."
+        return $false
+    }
+    # a machine value serves every user; a user or session value is the installer's own
+    if ($Entry.Prefix -eq 'env?:' -and (Get-ShimEnvStored $name $Global)) {
+        warn "'$name' keeps the value it already has."
+        return $false
+    }
+    Write-Host "Setting $(if ($Global) { 'system' } else { 'user' }) environment variable: $([char]0x1b)[34m$name$([char]0x1b)[0m = $([char]0x1b)[35m$($Entry.Value)$([char]0x1b)[0m"
+    # '%VAR%' is stored as written: the registry expands it at process start, which keeps a chain alive
+    Set-EnvVar -Name $name -Value $Entry.Value -Global:$Global
+    # the session copy is read as it stands, so it has to hold the expanded text
+    $sessionValue = [Environment]::ExpandEnvironmentVariables($Entry.Value)
+    Set-Content "env:\$name" $sessionValue
+    [PSCustomObject]@{ Value = $Entry.Value; SessionValue = $sessionValue }
+}
+
+function Remove-ShimEnvEntry($Entry, $Global, $InstallInfo) {
+    $record = $null
+    $records = $InstallInfo.env_installed
+    if ($null -ne $records) {
+        if ($Entry.Name -notin $records.PSObject.Properties.Name) { return $false }
+        $record = $records.PSObject.Properties[$Entry.Name].Value
+    }
+    $value = if ($record) { $record.Value } else { $Entry.Value }
+    # a value that differs only by case is someone else's
+    if ((Get-EnvVar -Name $Entry.Name -Global:$Global) -cne $value) { return $false }
+    Set-EnvVar -Name $Entry.Name -Value $null -Global:$Global
+    $sessionValue = if ($record) { $record.SessionValue } else { [Environment]::ExpandEnvironmentVariables($Entry.Value) }
+    if ((Get-Item "env:\$($Entry.Name)" -ErrorAction SilentlyContinue).Value -ceq $sessionValue) {
+        Remove-Item "env:\$($Entry.Name)" -ErrorAction SilentlyContinue
+    }
+    return $true
+}
+
+function New-ShimFromManifest($Manifest, $Dir, $Global, $Arch, $PersistDir = $null, $Version = $null) {
     $shims = @(arch_specific 'bin' $Manifest $Arch | Where-Object { $_ -ne $null })
     if (!$shims) { return }
     # the source is checked before the shims are created, so a bad one warns once
     $null = Get-ShimTemplate
+    $env = @((Get-ShimEnvSplit $Manifest $Arch $Dir $PersistDir $Version $Global).Shim)
     $shims | ForEach-Object {
         $target, $name, $arg = Get-ShimDefinition $_
         Write-Output "Creating shim for '$name'."
@@ -530,7 +807,7 @@ function New-ShimFromManifest($Manifest, $Dir, $Global, $Arch) {
         }
         if (!$bin) { abort "Can't shim '$target': File doesn't exist." }
 
-        New-Shim $bin $Global $name (substitute $arg @{ '$dir' = $Dir; '$original_dir' = $original_dir; '$persist_dir' = $persist_dir })
+        New-Shim $bin $Global $name (substitute $arg @{ '$dir' = $Dir; '$original_dir' = $original_dir; '$persist_dir' = $persist_dir }) $env
     }
 }
 
