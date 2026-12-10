@@ -73,6 +73,24 @@ function Invoke-CachedDownload ($app, $version, $url, $to, $cookies = $null, $us
     }
 }
 
+function Test-DownloadAuthorization ($url) {
+    if ($url -match '^https://api\.github\.com/repos' -and (Get-GitHubToken)) {
+        return $true
+    }
+
+    $privateHosts = @(get_config PRIVATE_HOSTS | Where-Object { $null -ne $_ -and $url -match $_.match })
+    foreach ($privateHost in $privateHosts) {
+        if ($privateHost.Headers) {
+            $headers = ConvertFrom-StringData -StringData $privateHost.Headers
+            if ($headers.Keys -contains 'Authorization') {
+                return $true
+            }
+        }
+    }
+
+    return $false
+}
+
 function Start-Download ($url, $to, $cookies) {
     $progress = [console]::isoutputredirected -eq $false -and
     $host.name -ne 'Windows PowerShell ISE Host'
@@ -82,7 +100,7 @@ function Start-Download ($url, $to, $cookies) {
         Invoke-Download $url $to $cookies $progress
     } catch {
         $e = $_.exception
-        if ($e.Response.StatusCode -eq 'Unauthorized') {
+        if ($e.Response.StatusCode -eq 'Unauthorized' -and (Test-DownloadAuthorization $url)) {
             warn 'Token might be misconfigured.'
         }
         if ($e.innerexception) { $e = $e.innerexception }
