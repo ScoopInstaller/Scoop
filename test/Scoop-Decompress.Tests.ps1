@@ -260,4 +260,29 @@ Describe 'Decompression function' -Tag 'Scoop', 'Windows', 'Decompress' {
             Test-Path $test | Should-BeFalse
         }
     }
+
+    Context 'missing extraction helper' {
+
+        It 'reports a missing 7zip executable instead of a parameter binding error' {
+            Mock Get-HelperPath { $null }
+            Mock get_config { $false }
+            { Expand-7zipArchive -Path 'archive.7z' -DestinationPath 'out' } | Should -Throw "*Extraction helper '7zip' cannot be used because '7z.exe' is missing.*scoop update -f 7zip*"
+        }
+
+        It 'reports a missing lessmsi executable instead of a parameter binding error' {
+            Mock Get-HelperPath { $null }
+            Mock get_config { $true }
+            { Expand-MsiArchive -Path 'archive.msi' -DestinationPath 'out' } | Should -Throw "*Extraction helper 'lessmsi' cannot be used because 'lessmsi.exe' is missing.*scoop update -f lessmsi*"
+        }
+
+        It 'reports a missing innounp executable instead of a parameter binding error' {
+            Mock Get-HelperPath { $null }
+            { Expand-InnoArchive -Path 'archive.exe' -DestinationPath 'out' } | Should -Throw "*Extraction helper 'innounp*innounp.exe' is missing.*scoop update -f innounp*"
+        }
+
+        It 'reports a missing dark executable instead of a parameter binding error' {
+            Mock Get-HelperPath { $null }
+            { Expand-DarkArchive -Path 'archive.exe' -DestinationPath 'out' } | Should -Throw '*Extraction helper*scoop update -f*'
+        }
+    }
 }
