@@ -76,7 +76,7 @@ param(
 . "$PSScriptRoot\..\lib\download.ps1"
 . "$PSScriptRoot\..\lib\install.ps1" # 'test_version_chars'
 
-if ($App -ne '*' -and (Test-Path $App -PathType Leaf)) {
+if ($App -ne '*' -and (Split-Path $App) -and (Test-Path $App -PathType Leaf)) {
     $Dir = Split-Path $App
     $files = Get-ChildItem $Dir -Filter (Split-Path $App -Leaf)
 } elseif ($Dir) {
