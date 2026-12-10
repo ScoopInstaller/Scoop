@@ -1,5 +1,52 @@
 # Description: Functions for decompressing archives or installers
 
+function Get-ExtractionHelperPath {
+    [CmdletBinding()]
+    [OutputType([String])]
+    param (
+        [Parameter(Mandatory = $true, Position = 0)]
+        [ValidateSet('7zip', 'Lessmsi', 'Innounp', 'Dark')]
+        [String]
+        $Helper
+    )
+    $HelperPath = Get-HelperPath -Helper $Helper
+    if (![String]::IsNullOrWhiteSpace($HelperPath)) {
+        return $HelperPath
+    }
+    $Candidates = @(switch ($Helper) {
+        '7zip' { @(@{ App = '7zip'; Executable = '7z.exe' }) }
+        'Lessmsi' { @(@{ App = 'lessmsi'; Executable = 'lessmsi.exe' }) }
+        'Innounp' { @(@{ App = 'innounp'; Executable = 'innounp.exe' }, @{ App = 'innounp-unicode'; Executable = 'innounp.exe' }) }
+        'Dark' { @(@{ App = 'dark'; Executable = 'dark.exe' }, @{ App = 'wixtoolset'; Executable = 'wix.exe' }) }
+    })
+    $App = $Candidates[0].App
+    $Executable = $Candidates[0].Executable
+    $Scopes = @()
+    foreach ($Candidate in $Candidates) {
+        $CandidateScopes = @()
+        if (Test-Path (appdir $Candidate.App $false)) {
+            $CandidateScopes += $false
+        }
+        if (Test-Path (appdir $Candidate.App $true)) {
+            $CandidateScopes += $true
+        }
+        if ($CandidateScopes.Count -gt 0) {
+            $App = $Candidate.App
+            $Executable = $Candidate.Executable
+            $Scopes = $CandidateScopes
+            break
+        }
+    }
+    $Message = "Extraction helper '$App' cannot be used because '$Executable' is missing."
+    if ($Scopes.Count -eq 1 -and $Scopes[0]) {
+        throw "$Message`nReinstall it with: scoop update -f $App --global"
+    }
+    if ($Scopes.Count -eq 1) {
+        throw "$Message`nReinstall it with: scoop update -f $App"
+    }
+    throw "$Message`nReinstall it with: scoop update -f $App`nFor a global installation: scoop update -f $App --global"
+}
+
 function Invoke-Extraction {
     param (
         [string]
@@ -93,7 +140,7 @@ function Expand-7zipArchive {
             throw "`nCannot find external 7-Zip (7z.exe) while 'use_external_7zip' is 'true'!`nRun 'scoop config use_external_7zip false' or install 7-Zip manually and try again."
         }
     } else {
-        $7zPath = Get-HelperPath -Helper 7zip
+        $7zPath = Get-ExtractionHelperPath -Helper 7zip
     }
     $LogPath = "$(Split-Path $Path)\7zip.log"
     $DestinationPath = $DestinationPath.TrimEnd('\')
@@ -195,7 +242,7 @@ function Expand-MsiArchive {
         $DestinationPath = "$DestinationPath\_tmp"
     }
     if ((get_config USE_LESSMSI)) {
-        $MsiPath = Get-HelperPath -Helper Lessmsi
+        $MsiPath = Get-ExtractionHelperPath -Helper Lessmsi
         $ArgList = @('x', $Path, "$DestinationPath\")
     } else {
         $MsiPath = 'msiexec.exe'
@@ -257,7 +304,7 @@ function Expand-InnoArchive {
     if ($Switches) {
         $ArgList += (-split $Switches)
     }
-    $Status = Invoke-ExternalCommand (Get-HelperPath -Helper Innounp) $ArgList -LogPath $LogPath
+    $Status = Invoke-ExternalCommand (Get-ExtractionHelperPath -Helper Innounp) $ArgList -LogPath $LogPath
     if (!$Status) {
         throw "Failed to extract files from $Path.`nLog file:`n  $(friendly_path $LogPath)`n$(new_issue_msg $app $bucket 'decompress error')"
     }
@@ -322,7 +369,7 @@ function Expand-DarkArchive {
         $Removal
     )
     $LogPath = "$(Split-Path $Path)\dark.log"
-    $DarkPath = Get-HelperPath -Helper Dark
+    $DarkPath = Get-ExtractionHelperPath -Helper Dark
     if ((Split-Path $DarkPath -Leaf) -eq 'wix.exe') {
         $ArgList = @('burn', 'extract', $Path, '-out', $DestinationPath, '-outba', "$DestinationPath\UX")
     } else {
