@@ -396,8 +396,54 @@ Describe 'New-Shim writing a .cmd body for a non-ASCII install path' -Tag 'Scoop
         $body -join "`n" | Should-BeLikeString '*apps\100%%done\current\bin\probe.cmd*'
     }
 
+    It 'reaches a python target through %~dp0' {
+        $target = Join-Path $nonAsciiBin 'probe.py'
+        [IO.File]::WriteAllText($target, 'pass')
+        New-Shim $target $false 'nonascii-py'
+
+        $body = & $bodyLines "$nonAsciiShims\nonascii-py.cmd"
+
+        & $nonAsciiLines $body | Should-BeCollection -Count 0
+        $body -join "`n" | Should-BeLikeString '*@python "%~dp0..\apps\probe\current\bin\probe.py"*'
+    }
+
+    It 'reaches a target with no known extension through %~dp0, for wslpath and cygpath' {
+        $target = Join-Path $nonAsciiBin 'probe.sh'
+        [IO.File]::WriteAllText($target, '#!/bin/sh')
+        New-Shim $target $false 'nonascii-sh'
+
+        $body = & $bodyLines "$nonAsciiShims\nonascii-sh.cmd"
+
+        & $nonAsciiLines $body | Should-BeCollection -Count 0
+        $body -join "`n" | Should-BeLikeString "*wslpath -u '%~dp0..\apps\probe\current\bin\probe.sh'*"
+        $body -join "`n" | Should-BeLikeString "*cygpath -u '%~dp0..\apps\probe\current\bin\probe.sh'*"
+    }
+
+    It 'runs the target through cmd.exe on a code page that cannot spell the path' {
+        # the body text can be right while cmd.exe still fails, so run one
+        $target = Join-Path $nonAsciiBin 'echo-args.ps1'
+        # ASCII source that records its arguments next to itself, so the harness never has to
+        # spell the non-ASCII path in a file PowerShell 5.1 would read as ANSI
+        [IO.File]::WriteAllText($target, "Set-Content -LiteralPath (Join-Path `$PSScriptRoot 'argv.txt') -Value (`$args -join '|')`nexit 3`n")
+        New-Shim $target $false 'exec-probe'
+        $record = Join-Path $nonAsciiBin 'argv.txt'
+        $shim = "$nonAsciiShims\exec-probe.cmd"
+
+        # 437 represents neither the accented nor the CJK name, so the old body cannot pass here
+        $start = New-Object Diagnostics.ProcessStartInfo
+        $start.FileName = "$env:SystemRoot\System32\cmd.exe"
+        $start.Arguments = "/d /c chcp 437>nul & call `"$shim`" one `"two three`""
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $process = [Diagnostics.Process]::Start($start)
+        $process.WaitForExit()
+
+        $process.ExitCode | Should-Be 3
+        (Get-Content -LiteralPath $record -Raw).Trim() | Should-Be 'one|two three'
+    }
+
     AfterEach {
-        'nonascii-ps1', 'nonascii-read', 'nonascii-bat', 'nonascii-jar', 'ascii-path', 'nested-path', 'percent-path' |
+        'nonascii-ps1', 'nonascii-read', 'nonascii-bat', 'nonascii-jar', 'ascii-path', 'nested-path', 'percent-path', 'nonascii-py', 'nonascii-sh', 'exec-probe' |
             ForEach-Object { Remove-Shim $_ $nonAsciiShims }
     }
 }
