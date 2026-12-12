@@ -302,6 +302,106 @@ Describe 'New-Shim' -Tag 'Scoop', 'Windows' {
     }
 }
 
+# cmd.exe reads a .cmd body in the console OEM code page, so the absolute path of an install under a
+# non-ASCII profile arrives as mojibake. %~dp0 is expanded by cmd.exe itself, so the executed lines
+# stay ASCII when the non-ASCII part is above both the shim directory and the target.
+Describe 'New-Shim writing a .cmd body for a non-ASCII install path' -Tag 'Scoop', 'Windows' {
+    BeforeAll {
+        $profiled = Join-Path $TestDrive ("Vin$([char]0x00ED)cius\scoop")
+        $nonAsciiShims = Join-Path $profiled 'shims'
+        $nonAsciiBin = Join-Path $profiled 'apps\probe\current\bin'
+        $null = [IO.Directory]::CreateDirectory($nonAsciiShims)
+        $null = [IO.Directory]::CreateDirectory($nonAsciiBin)
+        Mock shimdir { $nonAsciiShims }
+
+        # the first line is the '@rem' description every shim read-back relies on, not a command
+        $bodyLines = { param($Path) @(Get-Content -LiteralPath $Path -Encoding UTF8 | Select-Object -Skip 1) }
+        $nonAsciiLines = { param($Lines) @($Lines | Where-Object { $_ -match '[^\x00-\x7F]' }) }
+    }
+
+    It 'reaches the target through %~dp0 so the executed lines stay ASCII' {
+        $target = Join-Path $nonAsciiBin 'probe.ps1'
+        [IO.File]::WriteAllText($target, 'exit 0')
+        New-Shim $target $false 'nonascii-ps1'
+
+        $body = & $bodyLines "$nonAsciiShims\nonascii-ps1.cmd"
+
+        & $nonAsciiLines $body | Should-BeCollection -Count 0
+        $body -join "`n" | Should-BeLikeString '*%~dp0..\apps\probe\current\bin\probe.ps1*'
+    }
+
+    It 'keeps the absolute path in the comment the shim is read back from' {
+        $target = Join-Path $nonAsciiBin 'probe.ps1'
+        [IO.File]::WriteAllText($target, 'exit 0')
+        New-Shim $target $false 'nonascii-read'
+
+        (Get-Content -LiteralPath "$nonAsciiShims\nonascii-read.cmd" -Encoding UTF8)[0] | Should-Be "@rem $target"
+        Get-ShimTarget "$nonAsciiShims\nonascii-read.cmd" | Should-Be $target
+    }
+
+    It 'writes the same ASCII body for a batch target, which is the MSYS2 shim' {
+        $target = Join-Path $nonAsciiBin 'probe.cmd'
+        [IO.File]::WriteAllText($target, '@exit /b 0')
+        New-Shim $target $false 'nonascii-bat'
+
+        $body = & $bodyLines "$nonAsciiShims\nonascii-bat.cmd"
+
+        & $nonAsciiLines $body | Should-BeCollection -Count 0
+        $body -join "`n" | Should-BeLikeString '*"%~dp0..\apps\probe\current\bin\probe.cmd"*'
+    }
+
+    It 'changes into the target directory through %~dp0 for a jar target' {
+        $target = Join-Path $nonAsciiBin 'probe.jar'
+        [IO.File]::WriteAllText($target, 'not a real archive')
+        New-Shim $target $false 'nonascii-jar'
+
+        $body = & $bodyLines "$nonAsciiShims\nonascii-jar.cmd"
+
+        & $nonAsciiLines $body | Should-BeCollection -Count 0
+        $body | Should-ContainCollection '@pushd %~dp0..\apps\probe\current\bin'
+    }
+
+    It 'leaves the absolute path alone when the install path is ASCII' {
+        $target = Join-Path $working_dir 'shim-test.ps1'
+        New-Shim $target $false 'ascii-path'
+
+        $body = & $bodyLines "$nonAsciiShims\ascii-path.cmd"
+
+        $body -join "`n" | Should-BeLikeString "*`"$target`"*"
+        $body -join "`n" | Should-NotBeLikeString '*%~dp0*'
+    }
+
+    It 'keeps the absolute path when the non-ASCII part is below the shim directory' {
+        $nested = Join-Path $nonAsciiShims ([string][char]0x5DE5 + [char]0x5177)
+        $null = [IO.Directory]::CreateDirectory($nested)
+        $target = Join-Path $nested 'probe.ps1'
+        [IO.File]::WriteAllText($target, 'exit 0')
+        New-Shim $target $false 'nested-path'
+
+        $body = & $bodyLines "$nonAsciiShims\nested-path.cmd"
+
+        $body -join "`n" | Should-BeLikeString "*`"$target`"*"
+    }
+
+    It 'doubles a literal percent so cmd.exe does not expand it' {
+        $percentBin = Join-Path $profiled 'apps\100%done\current\bin'
+        $null = [IO.Directory]::CreateDirectory($percentBin)
+        $target = Join-Path $percentBin 'probe.cmd'
+        [IO.File]::WriteAllText($target, '@exit /b 0')
+        New-Shim $target $false 'percent-path'
+
+        $body = & $bodyLines "$nonAsciiShims\percent-path.cmd"
+
+        & $nonAsciiLines $body | Should-BeCollection -Count 0
+        $body -join "`n" | Should-BeLikeString '*apps\100%%done\current\bin\probe.cmd*'
+    }
+
+    AfterEach {
+        'nonascii-ps1', 'nonascii-read', 'nonascii-bat', 'nonascii-jar', 'ascii-path', 'nested-path', 'percent-path' |
+            ForEach-Object { Remove-Shim $_ $nonAsciiShims }
+    }
+}
+
 Describe 'Get-ShimTemplate' -Tag 'Scoop', 'Windows' {
     BeforeAll {
         Mock warn {}

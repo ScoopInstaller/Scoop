@@ -207,6 +207,21 @@ function New-Shim($Path, $Global, $Name, $Arg) {
     $relative_path = Resolve-Path -LiteralPath $resolved_path -Relative
     Pop-Location
 
+    # cmd.exe reads a .cmd file in the console OEM code page, so a non ASCII path in the body reaches
+    # the command as mojibake. %~dp0 is expanded by cmd.exe from the real path, so a body that goes
+    # through it stays ASCII and the console code page stops mattering. Only a target whose relative
+    # form is ASCII can be reached that way; anything else keeps the absolute path it has today.
+    $cmd_relative = "$resolved_path" -match '[^\x00-\x7F]' -and
+        "$relative_path" -notmatch '[^\x00-\x7F]' -and
+        "$relative_path" -notmatch '^(\.\\)?\w:'
+    $cmd_dir = Split-Path $resolved_path -Parent
+    $cmd_target = $resolved_path
+    if ($cmd_relative) {
+        # '%' is the one character cmd.exe expands in a batch file, so a literal one is doubled
+        $cmd_target = "%~dp0$("$relative_path".Replace('%', '%%'))"
+        $cmd_dir = "%~dp0$((Split-Path $relative_path -Parent).Replace('%', '%%'))"
+    }
+
     if ($Path -match '\.(exe|com)$') {
         # for programs with no awareness of any shell
         Rename-ShimOnConflict "$shim.shim" $Path
@@ -229,7 +244,7 @@ function New-Shim($Path, $Global, $Name, $Arg) {
         Rename-ShimOnConflict "$shim.cmd" $Path
         @(
             "@rem $resolved_path",
-            "@`"$resolved_path`" $Arg %*"
+            "@`"$cmd_target`" $Arg %*"
         ) -join "`r`n" | Out-UTF8File "$shim.cmd"
 
         Rename-ShimOnConflict $shim $Path
@@ -265,9 +280,9 @@ function New-Shim($Path, $Global, $Name, $Arg) {
             "@echo off",
             "where /q pwsh.exe",
             "if %errorlevel% equ 0 (",
-            "    pwsh -noprofile -ex unrestricted -file `"$resolved_path`" $Arg %*",
+            "    pwsh -noprofile -ex unrestricted -file `"$cmd_target`" $Arg %*",
             ") else (",
-            "    powershell -noprofile -ex unrestricted -file `"$resolved_path`" $Arg %*",
+            "    powershell -noprofile -ex unrestricted -file `"$cmd_target`" $Arg %*",
             ")"
         ) -join "`r`n" | Out-UTF8File "$shim.cmd"
 
@@ -285,8 +300,8 @@ function New-Shim($Path, $Global, $Name, $Arg) {
         Rename-ShimOnConflict "$shim.cmd" $Path
         @(
             "@rem $resolved_path",
-            "@pushd $(Split-Path $resolved_path -Parent)",
-            "@java -jar `"$resolved_path`" $Arg %*",
+            "@pushd $cmd_dir",
+            "@java -jar `"$cmd_target`" $Arg %*",
             "@popd"
         ) -join "`r`n" | Out-UTF8File "$shim.cmd"
 
@@ -306,7 +321,7 @@ function New-Shim($Path, $Global, $Name, $Arg) {
         Rename-ShimOnConflict "$shim.cmd" $Path
         @(
             "@rem $resolved_path",
-            "@python `"$resolved_path`" $Arg %*"
+            "@python `"$cmd_target`" $Arg %*"
         ) -join "`r`n" | Out-UTF8File "$shim.cmd"
 
         Rename-ShimOnConflict $shim $Path
@@ -323,12 +338,12 @@ function New-Shim($Path, $Global, $Name, $Arg) {
             '@echo off',
             'bash -c "command -v wslpath >/dev/null"',
             'if %errorlevel% equ 0 (',
-            "  bash `"`$(wslpath -u '$resolved_path')`" $quoted_arg %*",
+            "  bash `"`$(wslpath -u '$cmd_target')`" $quoted_arg %*",
             ') else (',
             "  set args=$quoted_arg %*",
             '  setlocal enabledelayedexpansion',
             '  if not "!args!"=="" set args=!args:"=""!',
-            "  bash -c `"`$(cygpath -u '$resolved_path') !args!`"",
+            "  bash -c `"`$(cygpath -u '$cmd_target') !args!`"",
             ')'
         ) -join "`r`n" | Out-UTF8File "$shim.cmd"
 
