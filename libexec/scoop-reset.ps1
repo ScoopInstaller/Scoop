@@ -103,16 +103,9 @@ $apps | ForEach-Object {
     $requested = $version
     $version = $old_version
     env_rm_path $old_manifest $old_ref $persist_dir $global $old_arch $version
-    env_rm $old_manifest $old_ref $persist_dir $global $old_arch $version $old_info
+    env_rm $old_manifest $old_ref $persist_dir $global $old_arch $version
     $version = $requested
-    $linkInfo = [PSCustomObject]@{ env_installed = [PSCustomObject]@{} }
-    try {
-        link_app $manifest $dir $original_dir $persist_dir $global $architecture $linkInfo
-        save_env_installed $app $requested $global $linkInfo.env_installed
-    } catch {
-        try { save_env_installed $app $requested $global $linkInfo.env_installed } catch { Write-Verbose $_.Exception.Message }
-        throw
-    }
+    link_app $manifest $dir $original_dir $persist_dir $global $architecture
 }
 
 $failed_count = show_failed_apps $failed 'reset'

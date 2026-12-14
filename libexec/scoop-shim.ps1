@@ -99,7 +99,7 @@ switch ($SubCommand) {
                     if (!$commandArgs) {
                         $commandArgs = (Read-ShimFile $source).Arguments
                     }
-                    # the alias serves the same app, but a line this body cannot read would reach it as written
+                    # a line this body cannot read would reach the alias as written
                     $features = @((Get-ShimFeatures (Get-ShimTemplate)).Features)
                     $sourceEnv = @((Read-ShimFile $source).Env)
                     $commandEnv = @($sourceEnv | Where-Object { !(Get-ShimEnvUnresolved $_ $features) })

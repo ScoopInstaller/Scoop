@@ -59,7 +59,7 @@ function do_uninstall($app, $global) {
     $refdir = unlink_current $dir
 
     env_rm_path $manifest $refdir $persist_dir $global $architecture $version
-    env_rm $manifest $refdir $persist_dir $global $architecture $version $install
+    env_rm $manifest $refdir $persist_dir $global $architecture $version
 
     $appdir = appdir $app $global
     try {

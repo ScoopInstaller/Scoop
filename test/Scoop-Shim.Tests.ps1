@@ -391,7 +391,7 @@ Describe 'Update-ShimInstance' -Tag 'Scoop', 'Windows' {
         Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.4.0'; Features = @('expand', 'dp0') } }
         Mock appsdir { $working_dir }
         Mock warn {}
-        $content = "path = `"$working_dir\stale-app\stale-app.exe`"`r`nenv?:SCOOP_STALE = x`r`nenv!:APP_QUOTED = `"C:\app`"`r`n"
+        $content = "path = `"$working_dir\stale-app\stale-app.exe`"`r`nenv?:SCOOP_STALE = x`r`nAPP_BARE = C:\app`r`n"
         [IO.File]::WriteAllText("$shimdir\shim-test.shim", $content)
 
         Update-ShimInstance -Instance 'shim-test' -Global $false 6>$null
@@ -406,29 +406,11 @@ Describe 'Update-ShimInstance' -Tag 'Scoop', 'Windows' {
 
         Should-Invoke -CommandName warn -Times 1
 
-        # a body that reads the prefix but cannot expand the value reports that line as well
-        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force') } }
-        [IO.File]::WriteAllText("$shimdir\shim-test.shim", "path = `"$working_dir\stale-app\stale-app.exe`"`r`nenv?:SCOOP_STALE = %TEMP%\x`r`n")
-        Update-ShimInstance -Instance 'shim-test' -Global $false 6>$null
-
-        Should-Invoke -CommandName warn -Times 2 -ParameterFilter { $msg -like "*'stale-app'*reset*" }
-
         Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand') } }
         [IO.File]::WriteAllText("$shimdir\shim-test.shim", "path = `"$working_dir\stale-app\stale-app.exe`"`r`nenv?:SCOOP_DP0 = %~dp0data`r`n")
         Update-ShimInstance -Instance 'shim-test' -Global $false 6>$null
 
         Should-Invoke -CommandName warn -Times 1 -ParameterFilter { $msg -like "*'%~dp0'*'stale-app'*" -and $msg -like "*'dp0'*`$dir*" -and $msg -notlike '*reset*' }
-    }
-
-    It 'reports bare env lines when the new body lacks env support' {
-        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('expand', 'dp0') } }
-        Mock appsdir { $working_dir }
-        Mock warn {}
-        [IO.File]::WriteAllText("$shimdir\shim-test.shim", "path = `"$working_dir\stale-app\stale-app.exe`"`r`nAPP_CONFIG = C:\app`r`n")
-
-        Update-ShimInstance -Instance 'shim-test' -Global $false 6>$null
-
-        Should-Invoke warn -Times 1 -ParameterFilter { $msg -like "*'stale-app'*reset*" }
     }
 
     It 'migrates the Sysnative target of a saved shim' {
