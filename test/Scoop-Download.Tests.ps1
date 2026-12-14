@@ -1,6 +1,8 @@
 BeforeAll {
     . "$PSScriptRoot\Scoop-TestLib.ps1"
     . "$PSScriptRoot\..\lib\core.ps1"
+    . "$PSScriptRoot\..\lib\buckets.ps1"
+    . "$PSScriptRoot\..\lib\manifest.ps1"
     . "$PSScriptRoot\..\lib\download.ps1"
 }
 
@@ -191,5 +193,276 @@ Describe 'Get-GitHubToken' -Tag 'Scoop' {
 
     It 'tolerates StrictMode when reading the probe cache before it was assigned' {
         & { Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'; Get-GitHubToken } | Should-Be 'gho_FROM_CLI'
+    }
+}
+
+Describe 'Test-FileUri' -Tag 'Scoop' {
+    It 'returns true for <url>' -TestCases @(
+        @{ url = 'file:///D:/bucket/releases/app.zip' }
+        @{ url = 'FILE:///D:/bucket/releases/app.zip#/renamed.zip' }
+        @{ url = 'file://server/share/app.zip' }
+    ) {
+        Test-FileUri $url | Should-BeTrue
+    }
+
+    It 'returns false for <url>' -TestCases @(
+        @{ url = 'https://example.com/app.zip' }
+        @{ url = 'http://example.com/app.zip' }
+        @{ url = 'not-a-uri' }
+        @{ url = $null }
+    ) {
+        Test-FileUri $url | Should-BeFalse
+    }
+}
+
+Describe 'check_hash' -Tag 'Scoop' {
+    It 'fails cleanly when the file does not exist (<case>)' -TestCases @(
+        @{ case = 'with hash'; hash = '0' * 64 }
+        @{ case = 'without hash'; hash = $null }
+    ) {
+        $missing = Join-Path $TestDrive 'does-not-exist.zip'
+        $ok, $err = check_hash $missing $hash 'main/app'
+        $ok | Should-BeFalse
+        $err | Should-BeLikeString '*does not exist*'
+    }
+}
+
+Describe 'Invoke-CachedAria2Download' -Tag 'Scoop' {
+    BeforeAll {
+        Set-Item -Path function:script:url -Value { param($manifest, $arch) arch_specific 'url' $manifest $arch }
+    }
+
+    AfterAll {
+        Remove-Item -Path function:script:url -ErrorAction Ignore
+    }
+
+    BeforeEach {
+        $cachedir = Join-Path $TestDrive ([guid]::NewGuid().ToString())
+        $script:targetDir = Join-Path $TestDrive ([guid]::NewGuid().ToString())
+        New-Item -ItemType Directory -Path $cachedir, $script:targetDir -Force | Out-Null
+        $script:bucket = 'local'
+        $script:fallbackEnabled = $true
+
+        Mock error {}
+        Mock warn {}
+        Mock info {}
+        Mock Write-Host {}
+        Mock new_issue_msg { 'issue' }
+        Mock get_config {
+            switch ($name) {
+                'ARIA2-FALLBACK-ENABLED' { $script:fallbackEnabled }
+                'aria2-options' { $null }
+                'PROXY' { 'none' }
+                default { $default }
+            }
+        }
+    }
+
+    AfterEach {
+    }
+
+    It 'downloads a file:// URL without invoking aria2' {
+        $src = Join-Path $TestDrive 'app.zip'
+        [IO.File]::WriteAllText($src, 'local-package-bytes')
+        $hash = (Get-FileHash -Path $src -Algorithm SHA256).Hash.ToLower()
+        $fileUrl = ([System.Uri]$src).AbsoluteUri
+        $manifest = [PSCustomObject]@{ version = '1.0'; url = $fileUrl; hash = $hash }
+
+        Mock Get-HelperPath { throw 'aria2 should not be invoked' }
+
+        $result = Invoke-CachedAria2Download 'app' '1.0' $manifest '64bit' $script:targetDir $null $true $true
+
+        $result | Should-BeTrue
+        Should-Invoke -CommandName Get-HelperPath -Times 0 -Exactly
+        Test-Path (Join-Path $script:targetDir 'app.zip') | Should-BeTrue
+        (Get-FileHash -Path (Join-Path $script:targetDir 'app.zip') -Algorithm SHA256).Hash.ToLower() | Should-Be $hash
+    }
+
+    It 'excludes file:// URLs from the aria2 input file when mixed with HTTP URLs' {
+        $localSrc = Join-Path $TestDrive 'local.zip'
+        [IO.File]::WriteAllText($localSrc, 'local-bytes')
+        $localHash = (Get-FileHash -Path $localSrc -Algorithm SHA256).Hash.ToLower()
+        $fileUrl = ([System.Uri]$localSrc).AbsoluteUri
+
+        $remoteSrc = Join-Path $TestDrive 'remote-src.zip'
+        [IO.File]::WriteAllText($remoteSrc, 'remote-bytes')
+        $remoteHash = (Get-FileHash -Path $remoteSrc -Algorithm SHA256).Hash.ToLower()
+        $remoteUrl = 'https://example.com/remote.zip'
+        $remoteCached = cache_path 'mixedapp' '1.0' $remoteUrl
+
+        $capturedInput = Join-Path $TestDrive 'captured-urls.txt'
+        $mockAria2 = Join-Path $TestDrive 'mock-aria2.cmd'
+        $cmdContent = @(
+            '@echo off'
+            "copy /y `"$cachedir\mixedapp.txt`" `"$capturedInput`" >nul"
+            "copy /y `"$remoteSrc`" `"$remoteCached`" >nul"
+            'exit /b 0'
+        ) -join "`r`n"
+        [IO.File]::WriteAllText($mockAria2, $cmdContent)
+
+        Mock Get-HelperPath { $mockAria2 }
+
+        $manifest = [PSCustomObject]@{
+            version = '1.0'
+            url     = @($remoteUrl, $fileUrl)
+            hash    = @($remoteHash, $localHash)
+        }
+
+        $result = Invoke-CachedAria2Download 'mixedapp' '1.0' $manifest '64bit' $script:targetDir $null $true $true
+
+        $result | Should-BeTrue
+        Should-Invoke -CommandName Get-HelperPath -Times 1 -Exactly
+        $aria2Input = [IO.File]::ReadAllText($capturedInput)
+        $aria2Input | Should-BeLikeString "*$remoteUrl*"
+        $aria2Input | Should-NotBeLikeString '*file://*'
+        Test-Path (Join-Path $script:targetDir 'remote.zip') | Should-BeTrue
+        Test-Path (Join-Path $script:targetDir 'local.zip') | Should-BeTrue
+    }
+
+    It 'fails without hashing when a file:// URL target is missing' {
+        $missing = Join-Path $TestDrive 'missing.zip'
+        $manifest = [PSCustomObject]@{
+            version = '1.0'
+            url     = ([System.Uri]$missing).AbsoluteUri
+            hash    = '0' * 64
+        }
+
+        Mock Get-HelperPath { throw 'aria2 should not be invoked' }
+        Mock check_hash { throw 'check_hash should not be invoked' }
+
+        $result = Invoke-CachedAria2Download 'missingapp' '1.0' $manifest '64bit' $script:targetDir $null $true $true
+
+        $result | Should-BeFalse
+        Should-Invoke -CommandName Get-HelperPath -Times 0 -Exactly
+        Should-Invoke -CommandName check_hash -Times 0 -Exactly
+    }
+
+    It 'does not hash a non-existent file when aria2 exits 0 without downloading' {
+        $mockAria2 = Join-Path $TestDrive 'noop-aria2.cmd'
+        [IO.File]::WriteAllText($mockAria2, "@echo off`r`nexit /b 0")
+        Mock Get-HelperPath { $mockAria2 }
+        Mock check_hash { throw 'check_hash should not be invoked' }
+
+        $manifest = [PSCustomObject]@{
+            version = '1.0'
+            url     = 'https://example.com/missing.zip'
+            hash    = '0' * 64
+        }
+
+        $result = Invoke-CachedAria2Download 'noopapp' '1.0' $manifest '64bit' $script:targetDir $null $true $true
+
+        $result | Should-BeFalse
+        Should-Invoke -CommandName check_hash -Times 0 -Exactly
+    }
+
+    It 'does not hash a non-existent file when aria2 and fallback both fail' {
+        $mockAria2 = Join-Path $TestDrive 'fail-aria2.cmd'
+        [IO.File]::WriteAllText($mockAria2, "@echo off`r`nexit /b 3")
+        Mock Get-HelperPath { $mockAria2 }
+        Mock Invoke-CachedDownload { throw '404 Not Found' }
+        Mock check_hash { throw 'check_hash should not be invoked' }
+
+        $manifest = [PSCustomObject]@{
+            version = '1.0'
+            url     = 'https://example.com/missing.zip'
+            hash    = '0' * 64
+        }
+
+        $result = Invoke-CachedAria2Download 'failapp' '1.0' $manifest '64bit' $script:targetDir $null $true $true
+
+        $result | Should-BeFalse
+        Should-Invoke -CommandName check_hash -Times 0 -Exactly
+    }
+
+    It 'falls back only for aria2 URLs and preserves source for hashing when use_cache is false' {
+        $localSrc = Join-Path $TestDrive 'local-fb.zip'
+        [IO.File]::WriteAllText($localSrc, 'local-fb-bytes')
+        $localHash = (Get-FileHash -Path $localSrc -Algorithm SHA256).Hash.ToLower()
+        $fileUrl = ([System.Uri]$localSrc).AbsoluteUri
+
+        $remoteBytes = [System.Text.Encoding]::UTF8.GetBytes('remote-fb-bytes')
+        $remoteTmp = Join-Path $TestDrive 'remote-fb-hash.zip'
+        [IO.File]::WriteAllBytes($remoteTmp, $remoteBytes)
+        $remoteHash = (Get-FileHash -Path $remoteTmp -Algorithm SHA256).Hash.ToLower()
+        $remoteUrl = 'https://example.com/remote-fb.zip'
+
+        $mockAria2 = Join-Path $TestDrive 'fail-aria2-fb.cmd'
+        [IO.File]::WriteAllText($mockAria2, "@echo off`r`nexit /b 3")
+        Mock Get-HelperPath { $mockAria2 }
+        Mock Start-Download -ParameterFilter { $url -eq $fileUrl } {
+            [IO.File]::WriteAllBytes($to, [IO.File]::ReadAllBytes($localSrc))
+        }
+        Mock Start-Download -ParameterFilter { $url -eq $remoteUrl } {
+            [IO.File]::WriteAllBytes($to, $remoteBytes)
+        }
+
+        $manifest = [PSCustomObject]@{
+            version = '1.0'
+            url     = @($remoteUrl, $fileUrl)
+            hash    = @($remoteHash, $localHash)
+        }
+
+        $result = Invoke-CachedAria2Download 'fbapp' '1.0' $manifest '64bit' $script:targetDir $null $false $true
+
+        $result | Should-BeTrue
+        Should-Invoke -CommandName Start-Download -ParameterFilter { $url -eq $fileUrl } -Times 1 -Exactly
+        Should-Invoke -CommandName Start-Download -ParameterFilter { $url -eq $remoteUrl } -Times 1 -Exactly
+        Test-Path (Join-Path $script:targetDir 'remote-fb.zip') | Should-BeTrue
+        Test-Path (Join-Path $script:targetDir 'local-fb.zip') | Should-BeTrue
+    }
+}
+
+Describe 'Invoke-ScoopDownload' -Tag 'Scoop' {
+    BeforeAll {
+        Set-Item -Path function:script:url -Value { param($manifest, $arch) arch_specific 'url' $manifest $arch }
+    }
+
+    AfterAll {
+        Remove-Item -Path function:script:url -ErrorAction Ignore
+    }
+
+    BeforeEach {
+        $cachedir = Join-Path $TestDrive ([guid]::NewGuid().ToString())
+        $script:targetDir = Join-Path $TestDrive ([guid]::NewGuid().ToString())
+        New-Item -ItemType Directory -Path $cachedir, $script:targetDir -Force | Out-Null
+
+        Mock error {}
+        Mock warn {}
+        Mock info {}
+        Mock Write-Host {}
+        Mock new_issue_msg { 'issue' }
+        Mock get_config { $default }
+    }
+
+    AfterEach {
+    }
+
+    It 'downloads a file:// URL even when aria2 is enabled' {
+        $src = Join-Path $TestDrive 'scoop-dl.zip'
+        [IO.File]::WriteAllText($src, 'scoop-dl-bytes')
+        $hash = (Get-FileHash -Path $src -Algorithm SHA256).Hash.ToLower()
+        $manifest = [PSCustomObject]@{ version = '1.0'; url = ([System.Uri]$src).AbsoluteUri; hash = $hash }
+
+        Mock Test-Aria2Enabled { $true }
+        Mock Get-HelperPath { throw 'aria2 should not be invoked' }
+
+        $files = Invoke-ScoopDownload 'dlapp' '1.0' $manifest 'local' '64bit' $script:targetDir $true $true
+
+        $files | Should-BeCollection @('scoop-dl.zip')
+        Should-Invoke -CommandName Get-HelperPath -Times 0 -Exactly
+        Test-Path (Join-Path $script:targetDir 'scoop-dl.zip') | Should-BeTrue
+    }
+
+    It 'returns null without hashing if download produces no file in non-aria2 mode' {
+        $manifest = [PSCustomObject]@{ version = '1.0'; url = 'https://example.com/missing.zip'; hash = '0' * 64 }
+
+        Mock Test-Aria2Enabled { $false }
+        Mock Invoke-CachedDownload {}
+        Mock check_hash { throw 'check_hash should not be invoked' }
+
+        $files = Invoke-ScoopDownload 'dlapp' '1.0' $manifest 'local' '64bit' $script:targetDir $true $true
+
+        $files | Should-BeNull
+        Should-Invoke -CommandName check_hash -Times 0 -Exactly
     }
 }

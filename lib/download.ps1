@@ -30,6 +30,11 @@ function Invoke-ScoopDownload ($app, $version, $manifest, $bucket, $architecture
                 return $null
             }
 
+            if (!(Test-Path -LiteralPath "$dir\$fname")) {
+                error $(new_issue_msg $app $bucket 'download failed')
+                return $null
+            }
+
             if ($check_hash) {
                 $manifest_hash = hash_for_url $manifest $url $architecture
                 $ok, $err = check_hash "$dir\$fname" $manifest_hash $(show_app $app $bucket)
@@ -354,7 +359,7 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
     # aria2 input file
     $urlstxt = Join-Path $cachedir "$app.txt"
     $urlstxt_content = ''
-    $download_finished = $true
+    $aria2Urls = @()
 
     # aria2 options
     $options = @(
@@ -409,8 +414,18 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
 
         if ((Test-Path $data.$url.source) -and -not((Test-Path "$($data.$url.source).aria2") -or (Test-Path $urlstxt)) -and $use_cache) {
             Write-Host "Loading $([char]0x1b)[36m$(url_remote_filename $url)$([char]0x1b)[0m from cache."
+        } elseif (Test-FileUri $url) {
+            # aria2 does not support the file:// URI scheme; download directly via System.Net
+            try {
+                Invoke-CachedDownload $app $version $url $null $cookies $use_cache
+            } catch {
+                Write-Host -ForegroundColor DarkRed $_
+                error "URL $url is not valid"
+                error $(new_issue_msg $app $bucket 'download failed')
+                return $false
+            }
         } else {
-            $download_finished = $false
+            $aria2Urls += $url
             # create aria2 input file content
             try {
                 $try_url = handle_special_urls $url
@@ -427,7 +442,7 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
         }
     }
 
-    if (-not($download_finished)) {
+    if ($aria2Urls.Count -gt 0) {
         # write aria2 input file
         if ($urlstxt_content -ne '') {
             ensure $cachedir | Out-Null
@@ -445,75 +460,85 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
         $oriConsoleEncoding = [Console]::OutputEncoding
         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
 
-        Invoke-Command ([scriptblock]::Create($aria2)) | ForEach-Object {
-            # Skip blank lines
-            if ([String]::IsNullOrWhiteSpace($_)) { return }
+        try {
+            Invoke-Command ([scriptblock]::Create($aria2)) | ForEach-Object {
+                # Skip blank lines
+                if ([String]::IsNullOrWhiteSpace($_)) { return }
 
-            # Prevent potential overlapping of text when one line is shorter
-            $len = $Host.UI.RawUI.WindowSize.Width - $_.Length - 20
-            $blank = if ($len -gt 0) { ' ' * $len } else { '' }
-            $color = 'Gray'
+                # Prevent potential overlapping of text when one line is shorter
+                $len = $Host.UI.RawUI.WindowSize.Width - $_.Length - 20
+                $blank = if ($len -gt 0) { ' ' * $len } else { '' }
+                $color = 'Gray'
 
-            if ($_.StartsWith('(OK):')) {
-                $noNewLine = $true
-                $color = 'Green'
-            } elseif ($_.StartsWith('[') -and $_.EndsWith(']')) {
-                $noNewLine = $true
-                $color = 'Cyan'
-            } elseif ($_.StartsWith('Download Results:')) {
-                $noNewLine = $false
-            }
-
-            Write-Host "`rDownload: $_$blank" -ForegroundColor $color -NoNewline:$noNewLine
-        }
-        Write-Host ''
-
-        if ($lastexitcode -gt 0) {
-            # Values containing "'" would break the aria2 command itself, so '...' spans are safe redaction boundaries
-            $aria2Diag = $aria2 -replace "--all-proxy-passwd='[^']*'", "--all-proxy-passwd='***'" -replace "--header='Cookie:[^']*'", "--header='Cookie: ***'"
-            $urlstxtDiag = $urlstxt_content -replace '(?<u>(?:https?|ftp)\S*?)\?\S*', '${u}?***'
-            if (-not (get_config ARIA2-FALLBACK-ENABLED $true)) {
-                error "Download failed! (Error $lastexitcode) $(aria_exit_code $lastexitcode)"
-                error $urlstxtDiag
-                error $aria2Diag
-                error $(new_issue_msg $app $bucket 'download via aria2 failed')
-                return $false
-            }
-
-            warn "Download failed! (Error $lastexitcode) $(aria_exit_code $lastexitcode)"
-            warn $urlstxtDiag
-            warn $aria2Diag
-
-            Write-Host 'Fallback to default downloader...'
-
-            try {
-                foreach ($url in $urls) {
-                    Invoke-CachedDownload $app $version $url "$($data.$url.target)" $cookies $use_cache
+                if ($_.StartsWith('(OK):')) {
+                    $noNewLine = $true
+                    $color = 'Green'
+                } elseif ($_.StartsWith('[') -and $_.EndsWith(']')) {
+                    $noNewLine = $true
+                    $color = 'Cyan'
+                } elseif ($_.StartsWith('Download Results:')) {
+                    $noNewLine = $false
                 }
-            } catch {
-                Write-Host $_ -ForegroundColor DarkRed
-                error "URL $url is not valid"
-                error $(new_issue_msg $app $bucket 'download failed')
-                return $false
+
+                Write-Host "`rDownload: $_$blank" -ForegroundColor $color -NoNewline:$noNewLine
             }
-        }
+            Write-Host ''
 
-        # remove aria2 input file when done
-        if (Test-Path $urlstxt, "$($data.$url.source).aria2*") {
+            if ($lastexitcode -gt 0) {
+                # Values containing "'" would break the aria2 command itself, so '...' spans are safe redaction boundaries
+                $aria2Diag = $aria2 -replace "--all-proxy-passwd='[^']*'", "--all-proxy-passwd='***'" -replace "--header='Cookie:[^']*'", "--header='Cookie: ***'"
+                $urlstxtDiag = $urlstxt_content -replace '(?<u>(?:https?|ftp)\S*?)\?\S*', '${u}?***'
+                if (-not (get_config ARIA2-FALLBACK-ENABLED $true)) {
+                    error "Download failed! (Error $lastexitcode) $(aria_exit_code $lastexitcode)"
+                    error $urlstxtDiag
+                    error $aria2Diag
+                    error $(new_issue_msg $app $bucket 'download via aria2 failed')
+                    return $false
+                }
+
+                warn "Download failed! (Error $lastexitcode) $(aria_exit_code $lastexitcode)"
+                warn $urlstxtDiag
+                warn $aria2Diag
+
+                Write-Host 'Fallback to default downloader...'
+
+                try {
+                    foreach ($url in $aria2Urls) {
+                        Invoke-CachedDownload $app $version $url $null $cookies $use_cache
+                    }
+                } catch {
+                    Write-Host $_ -ForegroundColor DarkRed
+                    error "URL $url is not valid"
+                    error $(new_issue_msg $app $bucket 'download failed')
+                    return $false
+                }
+            }
+
+            # remove aria2 input file when done
             Remove-Item $urlstxt -Force -ErrorAction SilentlyContinue
-            Remove-Item "$($data.$url.source).aria2*" -Force -ErrorAction SilentlyContinue
+            foreach ($aria2Url in $aria2Urls) {
+                Remove-Item "$($data.$aria2Url.source).aria2*" -Force -ErrorAction SilentlyContinue
+            }
+        } finally {
+            # Revert console encoding
+            [Console]::OutputEncoding = $oriConsoleEncoding
         }
-
-        # Revert console encoding
-        [Console]::OutputEncoding = $oriConsoleEncoding
     }
 
     foreach ($url in $urls) {
+        if (!(Test-Path $data.$url.source)) {
+            error $(new_issue_msg $app $bucket 'cached file not found')
+            return $false
+        }
 
         $metalink_filename = get_filename_from_metalink $data.$url.source
         if ($metalink_filename) {
             Remove-Item $data.$url.source -Force
             Rename-Item -Force (Join-Path -Path $cachedir -ChildPath $metalink_filename) $data.$url.source
+            if (!(Test-Path $data.$url.source)) {
+                error $(new_issue_msg $app $bucket 'cached file not found')
+                return $false
+            }
         }
 
         # run hash checks
@@ -536,11 +561,6 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
         }
 
         # copy or move file to target location
-        if (!(Test-Path $data.$url.source) ) {
-            error $(new_issue_msg $app $bucket 'cached file not found')
-            return $false
-        }
-
         if (!($dir -eq $cachedir)) {
             if ($use_cache) {
                 Copy-Item $data.$url.source $data.$url.target
@@ -663,7 +683,19 @@ function github_ratelimit_reached {
 
 ### URL handling
 
+function Test-FileUri($url) {
+    if ([string]::IsNullOrWhiteSpace($url)) {
+        return $false
+    }
+    $uri = $null
+    [System.Uri]::TryCreate($url, [System.UriKind]::Absolute, [ref]$uri) -and $uri.Scheme -eq 'file'
+}
+
 function handle_special_urls($url) {
+    # URLs with file scheme are local and never correspond to remote host special cases
+    if (Test-FileUri $url) {
+        return $url
+    }
     # FossHub.com
     if ($url -match '^(?:.*fosshub.com\/)(?<name>.*)(?:\/|\?dwl=)(?<filename>.*)$') {
         $Body = @{
@@ -829,6 +861,9 @@ function hash_for_url($manifest, $url, $arch) {
 
 function check_hash($file, $hash, $app_name) {
     # returns (ok, err)
+    if ([string]::IsNullOrEmpty($file) -or !(Test-Path -LiteralPath $file)) {
+        return $false, "File '$file' does not exist."
+    }
     if (!$hash) {
         warn "Warning: No hash in manifest. SHA256 for '$(fname $file)' is:`n    $((Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLower())"
         return $true, $null
