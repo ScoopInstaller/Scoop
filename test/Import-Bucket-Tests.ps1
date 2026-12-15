@@ -61,31 +61,37 @@ Describe 'Manifest env_set' {
         It 'does not read an env?: default in <_>' -TestCases $manifestFiles {
             $file = $_
             $manifest = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
-            $sections = @($manifest)
-            if ($manifest.PSObject.Properties['architecture']) {
-                foreach ($arch in '64bit', '32bit') {
-                    $section = $manifest.architecture.PSObject.Properties[$arch]
-                    if ($section) { $sections += $section.Value }
+            function Get-ManifestValue($section, $name) {
+                if (!$section) { return }
+                $property = $section.PSObject.Properties[$name]
+                if ($property) { $property.Value }
+            }
+            $architecture = Get-ManifestValue $manifest 'architecture'
+            $bad = @()
+            # the same fallback as arch_specific: the section's own value, else the root one
+            foreach ($arch in '64bit', '32bit', 'arm64') {
+                $section = Get-ManifestValue $architecture $arch
+                $envSet = Get-ManifestValue $section 'env_set'
+                if (!$envSet) { $envSet = Get-ManifestValue $manifest 'env_set' }
+                if (!$envSet) { continue }
+                $envAddPath = Get-ManifestValue $section 'env_add_path'
+                if (!$envAddPath) { $envAddPath = Get-ManifestValue $manifest 'env_add_path' }
+                $properties = @($envSet.PSObject.Properties)
+                $defaults = @($properties | Where-Object { $_.Name.StartsWith('env?:') } | ForEach-Object { $_.Name.Substring(5) })
+                if (!$defaults) { continue }
+                # only a self-read is allowed, so a default reading another default counts too
+                $readers = @($properties | ForEach-Object { [pscustomobject]@{ Name = ($_.Name -replace '^env[?!]:', ''); Value = [string]$_.Value } })
+                foreach ($item in @($envAddPath | Where-Object { $_ })) {
+                    $readers += [pscustomobject]@{ Name = $null; Value = [string]$item }
+                }
+                foreach ($reader in $readers) {
+                    foreach ($match in [regex]::Matches($reader.Value, '(?i)%([^%]+)%|\$\{env:([^}]+)\}|\$env:(\w+)')) {
+                        $name = @($match.Groups[1].Value, $match.Groups[2].Value, $match.Groups[3].Value) | Where-Object { $_ } | Select-Object -First 1
+                        if ($name -in $defaults -and $name -ne $reader.Name) { $bad += "$name in $($reader.Value)" }
+                    }
                 }
             }
-            # an 'env?:' default keeps a value that is already there, so a reader would get the declared value instead
-            $bad = @(foreach ($section in $sections) {
-                    $envSet = $section.PSObject.Properties['env_set']
-                    if (!$envSet) { continue }
-                    $properties = @($envSet.Value.PSObject.Properties)
-                    $defaults = @($properties | Where-Object { $_.Name.StartsWith('env?:') } | ForEach-Object { $_.Name.Substring(5) })
-                    if (!$defaults) { continue }
-                    $readers = @($properties | Where-Object { !$_.Name.StartsWith('env?:') } | ForEach-Object { [string]$_.Value })
-                    if ($section.PSObject.Properties['env_add_path']) {
-                        $readers += @($section.env_add_path | Where-Object { $_ } | ForEach-Object { [string]$_ })
-                    }
-                    foreach ($value in $readers) {
-                        foreach ($match in [regex]::Matches($value, '(?i)%([^%]+)%|\$\{env:([^}]+)\}|\$env:(\w+)')) {
-                            $name = @($match.Groups[1].Value, $match.Groups[2].Value, $match.Groups[3].Value) | Where-Object { $_ } | Select-Object -First 1
-                            if ($name -in $defaults) { "$name in $value" }
-                        }
-                    }
-                })
+            $bad = @($bad | Select-Object -Unique)
             if ($bad) {
                 Write-Host "  [!] $file reads an 'env?:' default: $($bad -join ', ')" -ForegroundColor Red
             }
