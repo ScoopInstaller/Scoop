@@ -163,6 +163,7 @@ function install_version($app, $manifest, $version, $architecture, $global, $buc
             return
         }
         ensure_install_dir_not_in_path $dir $global
+        $null = Get-ShimEnvSplit $manifest $architecture $dir $persist_dir $version -Validate
         $dir = link_current $dir
         $linked = $true
         link_app $manifest $dir $original_dir $persist_dir $global $architecture
@@ -480,13 +481,9 @@ function env_rm_path($manifest, $dir, $persist_dir, $global, $arch, $version = $
 
 function env_set($manifest, $dir, $persist_dir, $global, $arch, $version = $null) {
     if ($null -eq $version) { $version = $manifest.version }
-    $split = Get-ShimEnvSplit $manifest $arch $dir $persist_dir $version
+    $split = Get-ShimEnvSplit $manifest $arch $dir $persist_dir $version -Validate
     foreach ($entry in $split.Unsaved) {
         warn "'$($entry.Name)' is not saved: its value uses '%~dp0', which only a shim can resolve."
-    }
-    $self = @($split.Env | Where-Object { $_.Name -in @(Get-ShimEnvReferences $_.Raw) })
-    if ($self) {
-        abort "env_set '$($self[0].Name)' cannot reference itself when it goes into the environment; use env_add_path for PATH changes."
     }
     foreach ($entry in $split.Env) {
         Write-Output "Setting $(if ($global) { 'system' } else { 'user' }) environment variable: $([char]0x1b)[34m$($entry.Name)$([char]0x1b)[0m = $([char]0x1b)[35m$($entry.Value)$([char]0x1b)[0m"
@@ -498,10 +495,7 @@ function env_set($manifest, $dir, $persist_dir, $global, $arch, $version = $null
 
 function env_rm($manifest, $dir, $persist_dir, $global, $arch, $version = $null) {
     # only what 'env_set' writes, not a value that lives in the shim
-    $entries = @((Get-ShimEnvSplit $manifest $arch $dir $persist_dir $version).Env)
-    # a self-reference aborts env_set before it writes, so this manifest's variables are not ours to remove
-    if ($entries | Where-Object { $_.Name -in @(Get-ShimEnvReferences $_.Raw) }) { return }
-    foreach ($entry in $entries) {
+    foreach ($entry in @(Get-ShimEnvSplit $manifest $arch $dir $persist_dir $version).Env) {
         Write-Output "Removing $(if ($global) {'system'} else {'user'}) environment variable: $([char]0x1b)[34m$($entry.Name)$([char]0x1b)[0m"
         Set-EnvVar -Name $entry.Name -Value $null -Global:$global
         if (Test-Path "env:\$($entry.Name)") { Remove-Item "env:\$($entry.Name)" }

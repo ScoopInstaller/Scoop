@@ -678,7 +678,7 @@ function Get-ShimEnvOrder($Entries) {
     return $ordered
 }
 
-function Get-ShimEnvSplit($Manifest, $Arch, $dir, $persist_dir, $Version = $null) {
+function Get-ShimEnvSplit($Manifest, $Arch, $dir, $persist_dir, $Version = $null, [switch]$Validate) {
     $entries = @(Get-ShimEnvOrder @(Get-ShimEnvSet $Manifest $Arch $dir $persist_dir $Version))
     $shim = @()
     $env = @()
@@ -725,6 +725,12 @@ function Get-ShimEnvSplit($Manifest, $Arch, $dir, $persist_dir, $Version = $null
             # '%~dp0' names a directory only a shim resolves, so the saved value would never be usable
             if ($entry.Value -match '%~dp0') { $unsaved += $entry; continue }
             $env += $entry
+        }
+    }
+    if ($Validate) {
+        $self = @($env | Where-Object { $_.Name -in @(Get-ShimEnvReferences $_.Raw) })
+        if ($self) {
+            abort "env_set '$($self[0].Name)' cannot reference itself when it goes into the environment; use env_add_path for PATH changes."
         }
     }
     [pscustomobject]@{ Shim = $shim; Env = $env; Unsaved = $unsaved }

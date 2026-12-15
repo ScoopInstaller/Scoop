@@ -176,6 +176,26 @@ Describe 'prepare_app' -Tag 'Scoop' {
         prepare_app 'foo' '64bit' $false $manifest 'main' '1.0' $true $true $dir | Out-Null
         Should-Invoke Invoke-Extraction -Times 3
     }
+
+    It 'rejects a self-reference before the version is linked' {
+        Mock Invoke-HookScript {}
+        Mock Invoke-Installer { $true }
+        Mock ensure_install_dir_not_in_path {}
+        Mock link_current { $dir }
+        Mock link_app {}
+        Mock unlink_app {}
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        Mock warn {}
+        $dir = Join-Path $TestDrive 'foo'
+        $manifest = [PSCustomObject]@{ version = '1.0'; env_set = [pscustomobject]@{ APP_OPTS = '$env:APP_OPTS --config $dir' } }
+        $failed = @{}
+
+        install_version 'foo' $manifest '1.0' '64bit' $false 'main' $null @{} $failed $dir 'foo.zip'
+
+        Should-Invoke -CommandName link_current -Times 0
+        Should-Invoke -CommandName unlink_app -Times 0
+        $failed.Count | Should-Be 1
+    }
 }
 
 Describe 'prepare_app over a persisted directory' -Tag 'Scoop', 'Windows' {
@@ -951,12 +971,12 @@ Describe 'env_rm' -Tag 'Scoop', 'Windows' {
         Should-Invoke -CommandName Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'APP_HOME' }
     }
 
-    It 'leaves every variable alone when env_set would abort' {
+    It 'removes a self-referencing value older versions wrote' {
         $manifest = [PSCustomObject]@{ env_set = [PSCustomObject]@{ PATH = '$env:PATH;$dir\bin' } }
 
         env_rm $manifest 'C:\app' 'C:\persist' $false '64bit'
 
-        Should-Invoke -CommandName Set-EnvVar -Times 0
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'PATH' -and !$Value }
     }
 
 }

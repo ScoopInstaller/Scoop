@@ -398,6 +398,7 @@ function switch_version($ctx) {
         if (report_failed_deps $installed $app $app_key $failed) { return }
     }
     $ctx.new_architecture = $installed_architecture
+    $null = Get-ShimEnvSplit $installed $installed_architecture $installed_dir $ctx.persist_dir $version -Validate
     try {
         Write-Host "Switching '$app' ($old_version -> $version)"
         remove_obsolete_wiring $ctx $old_manifest $installed
