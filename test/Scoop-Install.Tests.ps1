@@ -631,12 +631,14 @@ Describe 'env_set' -Tag 'Scoop', 'Windows' {
         $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject]@{
                 'env?:SCOOP_DEFAULT' = '$dir\bin'
                 'env!:SCOOP_VAR'     = '%TEMP%\app'
+                APP_DEBUG            = 1
             } }
 
         env_set $manifest $TestDrive $TestDrive $false '64bit'
 
         Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_DEFAULT' -and $Value -eq "$TestDrive\bin" }
         Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_VAR' -and $Value -eq '%TEMP%\app' }
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_DEBUG' -and $Value -is [string] -and $Value -eq '1' }
     }
 
     It 'does not evaluate PowerShell expressions in env_set values' {
@@ -688,7 +690,7 @@ Describe 'env_set' -Tag 'Scoop', 'Windows' {
         Should-Invoke -CommandName Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'SCOOP_PATH' }
     }
 
-    It 'rejects environment self-references that cannot be removed safely' {
+    It 'rejects an invalid env_set' {
         Mock abort { throw $msg }
         $manifest = @{ bin = @('helper.ps1'); env_set = [pscustomobject]@{ 'env!:PATH' = '$env:PATH;$dir\bin' } }
 
@@ -696,6 +698,30 @@ Describe 'env_set' -Tag 'Scoop', 'Windows' {
 
         $manifest.env_set.'env!:PATH' = '%PATH%;$dir\bin'
         { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*cannot reference itself*'
+
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
+                'env!:APP_HOME'   = '%~dp0data'
+                'env!:APP_CONFIG' = '%APP_HOME%\config'
+            } }
+        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*shim-only*%~dp0*'
+
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
+                'env?:APP_HOME'   = '$dir'
+                'env!:APP_CONFIG' = '$env:APP_HOME\config'
+            } }
+        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*env?:*'
+
+        $manifest = @{ bin = @('env-host.exe'); env_add_path = @('%APP_HOME%\bin'); env_set = [pscustomobject]@{ 'env?:APP_HOME' = '$dir' } }
+        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*env?:*'
+
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject]@{
+                'env?:APP_HOME'   = '$dir'
+                'env!:APP_MARKED' = '%~dp0config;%APP_HOME%'
+            } }
+        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*env?:*'
+
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject]@{ "env!:APP`rpath = C:\x.exe`r;" = 'x' } }
+        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*invalid variable name*'
     }
 
     It 'keeps values dependent on env_set declarations in the environment' {
@@ -784,29 +810,6 @@ Describe 'env_set' -Tag 'Scoop', 'Windows' {
         )
     }
 
-    It 'rejects a value that reads a shim-only %~dp0 entry' {
-        Mock abort { throw $msg }
-        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
-                'env!:APP_HOME'   = '%~dp0data'
-                'env!:APP_CONFIG' = '%APP_HOME%\config'
-            } }
-
-        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*shim-only*%~dp0*'
-    }
-
-    It 'rejects a value that reads an env?: default' {
-        Mock abort { throw $msg }
-        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
-                'env?:APP_HOME'   = '$dir'
-                'env!:APP_CONFIG' = '$env:APP_HOME\config'
-            } }
-
-        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*env?:*'
-
-        $manifest = @{ bin = @('env-host.exe'); env_add_path = @('%APP_HOME%\bin'); env_set = [pscustomobject]@{ 'env?:APP_HOME' = '$dir' } }
-        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*env?:*'
-    }
-
     It 'keeps a value whose expansion would lose its quotes out of the shim' {
         Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
         $env:SCOOP_QUOTED = '"hello world"'
@@ -833,6 +836,11 @@ Describe 'env_set' -Tag 'Scoop', 'Windows' {
         env_set @{ bin = @('helper.ps1', 'env-host.exe'); env_set = $env_set } $TestDrive $TestDrive $false '64bit'
 
         Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_SHIM_DIR' -and $Value -eq "$TestDrive\bin" }
+
+        # a command that resolves to an .exe does run through the shim
+        env_set @{ bin = @('cmd'); env_set = $env_set } $TestDrive $TestDrive $false '64bit'
+
+        Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_SHIM_DIR' }
     }
 
     It 'keeps a value in the shim when a shortcut starts the app without it' {

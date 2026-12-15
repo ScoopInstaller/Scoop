@@ -85,7 +85,7 @@ Describe 'Manifest env_set' {
                     $readers += [pscustomobject]@{ Name = $null; Value = [string]$item }
                 }
                 foreach ($reader in $readers) {
-                    foreach ($match in [regex]::Matches($reader.Value, '(?i)%([^%]+)%|\$\{env:([^}]+)\}|\$env:(\w+)')) {
+                    foreach ($match in [regex]::Matches(($reader.Value -replace '(?i)%~dp0', ''), '(?i)%([^%]+)%|\$\{env:([^}]+)\}|\$env:(\w+)')) {
                         $name = @($match.Groups[1].Value, $match.Groups[2].Value, $match.Groups[3].Value) | Where-Object { $_ } | Select-Object -First 1
                         if ($name -in $defaults -and $name -ne $reader.Name) { $bad += "$name in $($reader.Value)" }
                     }

@@ -529,8 +529,9 @@ function Get-ShimDefinition($Item) {
 
 function Expand-ShimEnvValue($Value, $Version, $Dir, $PersistDir, $Known = $null) {
     # a manifest may name the directories Scoop put something in; nothing here runs an expression it wrote
+    $Value = [string]$Value
     $pattern = '\$\(appdir\s+(?<app>[\w.-]+)(?<scope>\s+\$global)?\s*\)|\$(?:\{(?<braced>dir|persist_dir|version|scoopdir|env:[^}]+)\}|(?<plain>dir|persist_dir|version|scoopdir)\b|(?<env>env:\w+))'
-    $references = [regex]::Matches([string]$Value, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $references = [regex]::Matches($Value, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     if (!$references.Count) { return $Value }
 
     $builder = New-Object System.Text.StringBuilder
@@ -574,7 +575,8 @@ function Expand-ShimEnvValue($Value, $Version, $Dir, $PersistDir, $Known = $null
 function Get-ShimEnvReferences($Raw, [switch]$Percent) {
     # only '%NAME%' is left for the body to expand at run time; the other forms are resolved here
     $pattern = if ($Percent) { '%([^%]+)%' } else { '(?i)\$\{env:([^}]+)\}|\$env:(\w+)|%([^%]+)%' }
-    $raw = if ($Percent) { [string]$Raw -replace '(?i)%~dp0', '' } else { [string]$Raw }
+    # '%~dp0' shares the '%' marker, so strip it before either scan
+    $raw = [string]$Raw -replace '(?i)%~dp0', ''
     foreach ($reference in [regex]::Matches($raw, $pattern)) {
         if ($Percent) { $reference.Groups[1].Value }
         elseif ($reference.Groups[1].Success) { $reference.Groups[1].Value }
@@ -624,11 +626,23 @@ function Test-ShimEnvRendersQuoted($Entry, $Known) {
     return $rendered -match '^"[\s\S]*"$'
 }
 
+# the path a manifest bin resolves to: beside the app first, else from PATH
+function Get-ShimBinPath($Target, $Dir, $OriginalDir = $null) {
+    if (Test-Path -LiteralPath "$Dir\$Target" -PathType leaf) { return "$Dir\$Target" }
+    if (Test-Path -LiteralPath $Target -PathType leaf) { return $Target }
+    if ($OriginalDir -and (Test-Path -LiteralPath "$OriginalDir\$Target" -PathType leaf)) { return "$OriginalDir\$Target" }
+    (Get-CommandLiteral $Target @('Application', 'ExternalScript')).Source
+}
+
 # only an exe/com bin runs through the body that reads a '.shim' file; other bins get a wrapper script
-function Test-ShimCarriesEnv($Bins) {
+function Test-ShimCarriesEnv($Bins, $Dir, $OriginalDir = $null) {
     if (!$Bins) { return $false }
     foreach ($bin in $Bins) {
-        if ((Get-ShimDefinition $bin)[0] -notmatch '\.(exe|com)$') { return $false }
+        $target = (Get-ShimDefinition $bin)[0]
+        $path = Get-ShimBinPath $target $Dir $OriginalDir
+        # a target that is not on disk yet keeps its manifest spelling
+        if (!$path) { $path = $target }
+        if ($path -notmatch '\.(exe|com)$') { return $false }
     }
     return $true
 }
@@ -671,9 +685,13 @@ function Get-ShimEnvSplit($Manifest, $Arch, $dir, $persist_dir, $Version = $null
     $env = @()
     $unsaved = @()
     if ($entries) {
+        $badNames = @($entries | Where-Object { $_.Name -match '[\r\n="]' } | ForEach-Object { $_.Name -replace '[\r\n]', ' ' })
+        if ($badNames) {
+            abort "env_set has an invalid variable name: $($badNames -join ', ')."
+        }
         $features = @((Get-ShimFeatures (Get-ShimTemplate)).Features)
         $bins = @(arch_specific 'bin' $Manifest $Arch | Where-Object { $_ })
-        $carries = Test-ShimCarriesEnv $bins
+        $carries = Test-ShimCarriesEnv $bins $dir $original_dir
         # only a '%VAR%' the body expands at run time needs its target in the environment
         $referenced = @(foreach ($entry in $entries) {
                 Get-ShimEnvReferences $entry.Raw -Percent | Where-Object { $_ -ne $entry.Name }
@@ -741,15 +759,7 @@ function New-ShimFromManifest($Manifest, $Dir, $Global, $Arch, $PersistDir = $nu
         $target, $name, $arg = Get-ShimDefinition $_
         Write-Output "Creating shim for '$name'."
 
-        if (Test-Path -LiteralPath "$Dir\$target" -PathType leaf) {
-            $bin = "$Dir\$target"
-        } elseif (Test-Path -LiteralPath $target -PathType leaf) {
-            $bin = $target
-        } elseif ($original_dir -and (Test-Path -LiteralPath "$original_dir\$target" -PathType leaf)) {
-            $bin = "$original_dir\$target"
-        } else {
-            $bin = (Get-CommandLiteral $target @('Application', 'ExternalScript')).Source
-        }
+        $bin = Get-ShimBinPath $target $Dir $original_dir
         if (!$bin) { abort "Can't shim '$target': File doesn't exist." }
 
         New-Shim $bin $Global $name (substitute $arg @{ '$dir' = $Dir; '$original_dir' = $original_dir; '$persist_dir' = $persist_dir }) $env
