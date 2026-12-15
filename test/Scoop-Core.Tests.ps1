@@ -257,6 +257,49 @@ Describe 'Add-Path' -Tag 'Scoop', 'Windows' {
             Remove-Item env:\COOP_TEST_PATH -ErrorAction SilentlyContinue
         }
     }
+    It 'should add every path when only some of them are already present' {
+        Mock Get-EnvVar { 'C:\scoop-test\a;C:\other' }
+        Mock Set-EnvVar {}
+        $before = $env:PATH
+        try {
+            $env:PATH = "C:\scoop-test\a;$before"
+            Add-Path -Path 'C:\scoop-test\a', 'C:\scoop-test\b' -Quiet
+
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Value -eq 'C:\scoop-test\a;C:\scoop-test\b;C:\other' }
+            (($env:PATH -split ';') -contains 'C:\scoop-test\b') | Should-BeTrue
+        } finally {
+            $env:PATH = $before
+        }
+    }
+    It 'should add every entry of a semicolon-joined path when only some of them are already present' {
+        Mock Get-EnvVar { 'C:\scoop-test\a;C:\other' }
+        Mock Set-EnvVar {}
+        $before = $env:PATH
+        try {
+            $env:PATH = "C:\scoop-test\a;$before"
+            Add-Path -Path 'C:\scoop-test\a;C:\scoop-test\b' -Quiet
+
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Value -eq 'C:\scoop-test\a;C:\scoop-test\b;C:\other' }
+            (($env:PATH -split ';') -contains 'C:\scoop-test\b') | Should-BeTrue
+        } finally {
+            $env:PATH = $before
+        }
+    }
+    It 'should not change anything when every path is already present' {
+        Mock Get-EnvVar { 'C:\other;C:\scoop-test\a;C:\scoop-test\b' }
+        Mock Set-EnvVar {}
+        $before = $env:PATH
+        try {
+            $env:PATH = "C:\other;C:\scoop-test\a;C:\scoop-test\b;$before"
+            $expected = $env:PATH
+            Add-Path -Path 'C:\scoop-test\a', 'C:\scoop-test\b' -Quiet
+
+            Should-Invoke Set-EnvVar -Times 0
+            $env:PATH | Should-Be $expected
+        } finally {
+            $env:PATH = $before
+        }
+    }
 }
 
 Describe 'currentdir' -Tag 'Scoop' {
