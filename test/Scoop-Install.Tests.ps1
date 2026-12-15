@@ -771,6 +771,28 @@ Describe 'env_set' -Tag 'Scoop', 'Windows' {
         }
     }
 
+    It 'expands a declaration whose name repeats' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
+                APP_ROOT        = 'global'
+                'env!:APP_ROOT' = '$env:APP_BASE\app'
+                APP_BASE        = '$dir'
+            } }
+
+        @((Get-ShimEnvSplit $manifest '64bit' $TestDrive $TestDrive '1.0').Shim.Value) | Should-BeCollection @("$TestDrive\app")
+    }
+
+    It 'orders a value after what it reads through a shim entry' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
+                APP_CONFIG      = '$env:APP_HOME\config'
+                'env!:APP_HOME' = '%APP_ROOT%\home'
+                APP_ROOT        = '$dir'
+            } }
+
+        (Get-ShimEnvSplit $manifest '64bit' $TestDrive $TestDrive '1.0').Env.Name | Should-BeCollection @('APP_ROOT', 'APP_CONFIG')
+    }
+
     It 'keeps values a shim line cannot hold in the environment' {
         Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
         Mock Add-Path {}
@@ -927,6 +949,14 @@ Describe 'env_rm' -Tag 'Scoop', 'Windows' {
         Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_ROOT' -and !$Value }
         Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_OPTS' -and !$Value }
         Should-Invoke -CommandName Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'APP_HOME' }
+    }
+
+    It 'leaves every variable alone when env_set would abort' {
+        $manifest = [PSCustomObject]@{ env_set = [PSCustomObject]@{ PATH = '$env:PATH;$dir\bin' } }
+
+        env_rm $manifest 'C:\app' 'C:\persist' $false '64bit'
+
+        Should-Invoke -CommandName Set-EnvVar -Times 0
     }
 
 }

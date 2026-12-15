@@ -484,10 +484,11 @@ function env_set($manifest, $dir, $persist_dir, $global, $arch, $version = $null
     foreach ($entry in $split.Unsaved) {
         warn "'$($entry.Name)' is not saved: its value uses '%~dp0', which only a shim can resolve."
     }
+    $self = @($split.Env | Where-Object { $_.Name -in @(Get-ShimEnvReferences $_.Raw) })
+    if ($self) {
+        abort "env_set '$($self[0].Name)' cannot reference itself when it goes into the environment; use env_add_path for PATH changes."
+    }
     foreach ($entry in $split.Env) {
-        if ($entry.Name -in @(Get-ShimEnvReferences $entry.Raw)) {
-            abort "env_set '$($entry.Name)' cannot reference itself when it goes into the environment; use env_add_path for PATH changes."
-        }
         Write-Output "Setting $(if ($global) { 'system' } else { 'user' }) environment variable: $([char]0x1b)[34m$($entry.Name)$([char]0x1b)[0m = $([char]0x1b)[35m$($entry.Value)$([char]0x1b)[0m"
         # '%VAR%' is stored as written: the registry expands it at process start
         Set-EnvVar -Name $entry.Name -Value $entry.Value -Global:$global
@@ -497,7 +498,10 @@ function env_set($manifest, $dir, $persist_dir, $global, $arch, $version = $null
 
 function env_rm($manifest, $dir, $persist_dir, $global, $arch, $version = $null) {
     # only what 'env_set' writes, not a value that lives in the shim
-    foreach ($entry in @(Get-ShimEnvSplit $manifest $arch $dir $persist_dir $version).Env) {
+    $entries = @((Get-ShimEnvSplit $manifest $arch $dir $persist_dir $version).Env)
+    # a self-reference aborts env_set before it writes, so this manifest's variables are not ours to remove
+    if ($entries | Where-Object { $_.Name -in @(Get-ShimEnvReferences $_.Raw) }) { return }
+    foreach ($entry in $entries) {
         Write-Output "Removing $(if ($global) {'system'} else {'user'}) environment variable: $([char]0x1b)[34m$($entry.Name)$([char]0x1b)[0m"
         Set-EnvVar -Name $entry.Name -Value $null -Global:$global
         if (Test-Path "env:\$($entry.Name)") { Remove-Item "env:\$($entry.Name)" }

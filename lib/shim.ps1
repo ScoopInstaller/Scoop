@@ -673,14 +673,13 @@ function Get-ShimEnvOrder($Entries) {
             break
         }
         $ordered += $ready
-        $readyNames = @($ready | ForEach-Object { $_.Name })
-        $pending = @($pending | Where-Object { $_.Name -notin $readyNames })
+        $pending = @($pending | Where-Object { $ready -notcontains $_ })
     }
     return $ordered
 }
 
 function Get-ShimEnvSplit($Manifest, $Arch, $dir, $persist_dir, $Version = $null) {
-    $entries = @(Get-ShimEnvSet $Manifest $Arch $dir $persist_dir $Version)
+    $entries = @(Get-ShimEnvOrder @(Get-ShimEnvSet $Manifest $Arch $dir $persist_dir $Version))
     $shim = @()
     $env = @()
     $unsaved = @()
@@ -727,7 +726,6 @@ function Get-ShimEnvSplit($Manifest, $Arch, $dir, $persist_dir, $Version = $null
             if ($entry.Value -match '%~dp0') { $unsaved += $entry; continue }
             $env += $entry
         }
-        $env = @(Get-ShimEnvOrder $env)
     }
     [pscustomobject]@{ Shim = $shim; Env = $env; Unsaved = $unsaved }
 }
