@@ -784,6 +784,47 @@ Describe 'env_set' -Tag 'Scoop', 'Windows' {
         )
     }
 
+    It 'rejects a value that reads a shim-only %~dp0 entry' {
+        Mock abort { throw $msg }
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
+                'env!:APP_HOME'   = '%~dp0data'
+                'env!:APP_CONFIG' = '%APP_HOME%\config'
+            } }
+
+        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*shim-only*%~dp0*'
+    }
+
+    It 'rejects a value that reads an env?: default' {
+        Mock abort { throw $msg }
+        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
+                'env?:APP_HOME'   = '$dir'
+                'env!:APP_CONFIG' = '$env:APP_HOME\config'
+            } }
+
+        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*env?:*'
+
+        $manifest = @{ bin = @('env-host.exe'); env_add_path = @('%APP_HOME%\bin'); env_set = [pscustomobject]@{ 'env?:APP_HOME' = '$dir' } }
+        { env_set $manifest $TestDrive $TestDrive $false '64bit' } | Should-Throw '*env?:*'
+    }
+
+    It 'keeps a value whose expansion would lose its quotes out of the shim' {
+        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
+        $env:SCOOP_QUOTED = '"hello world"'
+        try {
+            $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
+                    SCOOP_BASE        = '%SCOOP_QUOTED%'
+                    'env!:SCOOP_COPY' = '%SCOOP_BASE%'
+                } }
+
+            env_set $manifest $TestDrive $TestDrive $false '64bit'
+
+            # the body would strip the quotes the registry keeps, so the copy cannot live in a shim
+            Should-Invoke Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'SCOOP_COPY' }
+        } finally {
+            Remove-Item 'env:\SCOOP_QUOTED' -ErrorAction SilentlyContinue
+        }
+    }
+
     It 'keeps the fallback when one bin is not run through a shim' {
         Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
         $env_set = [pscustomobject]@{ 'env?:SCOOP_SHIM_DIR' = '$dir\bin' }

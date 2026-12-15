@@ -608,6 +608,22 @@ function Get-ShimEnvSet($Manifest, $Arch, $dir, $persist_dir, $Version = $null) 
     return $entries
 }
 
+# the body expands '%VAR%' and then strips wrapping quotes, so a value that renders quoted does not survive there
+function Test-ShimEnvRendersQuoted($Entry, $Known) {
+    $rendered = [string]$Entry.Value
+    # bounded, so two names that point at each other cannot keep expanding
+    for ($pass = 0; $pass -lt 4 -and $rendered -match '%[^%]+%'; $pass++) {
+        $before = $rendered
+        $rendered = [regex]::Replace($before, '(?i)%([^%]+)%', {
+                param($match)
+                $name = $match.Groups[1].Value
+                if ($Known.ContainsKey($name)) { $Known[$name] } else { [Environment]::GetEnvironmentVariable($name) }
+            })
+        if ($rendered -eq $before) { break }
+    }
+    return $rendered -match '^"[\s\S]*"$'
+}
+
 # only an exe/com bin runs through the body that reads a '.shim' file; other bins get a wrapper script
 function Test-ShimCarriesEnv($Bins) {
     if (!$Bins) { return $false }
@@ -662,7 +678,28 @@ function Get-ShimEnvSplit($Manifest, $Arch, $dir, $persist_dir, $Version = $null
         $referenced = @(foreach ($entry in $entries) {
                 Get-ShimEnvReferences $entry.Raw -Percent | Where-Object { $_ -ne $entry.Name }
             })
-        $unsafeNames = @($entries | Where-Object { $_.Value -match '[\r\n"]' -or ($_.Value -and $_.Value -ne $_.Value.Trim()) } | ForEach-Object { $_.Name })
+        $dp0Names = @($entries | Where-Object { $_.Value -match '%~dp0' } | ForEach-Object { $_.Name })
+        $dp0Dependencies = @(foreach ($entry in $entries) {
+                Get-ShimEnvReferences $entry.Raw | Where-Object { $_ -ne $entry.Name -and $_ -in $dp0Names } | ForEach-Object { "$($entry.Name) -> $_" }
+            })
+        if ($dp0Dependencies) {
+            abort "env_set cannot reference a shim-only '%~dp0' value: $($dp0Dependencies -join ', '). Use a literal '`$dir' path instead."
+        }
+        $defaults = @($entries | Where-Object { $_.Prefix -eq 'env?:' } | ForEach-Object { $_.Name })
+        $defaultReferences = @(
+            foreach ($entry in $entries) {
+                Get-ShimEnvReferences $entry.Raw | Where-Object { $_ -ne $entry.Name -and $_ -in $defaults } | ForEach-Object { "$($entry.Name) -> $_" }
+            }
+            foreach ($item in @(arch_specific 'env_add_path' $Manifest $Arch | Where-Object { $_ })) {
+                Get-ShimEnvReferences $item | Where-Object { $_ -in $defaults } | ForEach-Object { "env_add_path $item -> $_" }
+            }
+        )
+        if ($defaultReferences) {
+            abort "env_set cannot read an 'env?:' default: $($defaultReferences -join ', '). Use 'env!:' or a plain name instead."
+        }
+        $effective = @{}
+        foreach ($entry in $entries) { $effective[$entry.Name] = $entry.Value }
+        $unsafeNames = @($entries | Where-Object { $_.Value -match '[\r\n"]' -or ($_.Value -and $_.Value -ne $_.Value.Trim()) -or (Test-ShimEnvRendersQuoted $_ $effective) } | ForEach-Object { $_.Name })
         foreach ($entry in $entries) {
             $unresolved = if ($entry.Feature) { Get-ShimEnvUnresolved $entry $features }
             # a prefix asks for the shim; what it cannot carry is still saved, or the app is misconfigured
