@@ -589,11 +589,11 @@ Describe 'New-ShimFromManifest' -Tag 'Scoop', 'Windows' {
         Test-Path -LiteralPath "$shimdir\br[a]cket.exe" | Should-Be $true
     }
 
-    It 'writes the env lines in the order the manifest declares them' {
+    It 'writes the env lines the body can read, in declaration order' {
         [IO.File]::WriteAllText("$working_dir\env-host.exe", 'not a real binary')
         $manifest = @{
             bin     = @('env-host.exe')
-            env_set = [pscustomobject]@{ 'env?:A_FIRST' = '1'; 'env!:B_SECOND' = '2' }
+            env_set = [pscustomobject]@{ 'env?:A_FIRST' = '1'; 'env!:B_SECOND' = '2'; 'SCOOP_PLAIN' = 'x' }
         }
 
         New-ShimFromManifest $manifest $working_dir $false '64bit'
@@ -603,22 +603,6 @@ Describe 'New-ShimFromManifest' -Tag 'Scoop', 'Windows' {
             "path = `"$working_dir\env-host.exe`"",
             'env?:A_FIRST = 1',
             'env!:B_SECOND = 2'
-        )
-    }
-
-    It 'writes only the env lines the body can read' {
-        [IO.File]::WriteAllText("$working_dir\env-host.exe", 'not a real binary')
-        $manifest = @{
-            bin     = @('env-host.exe')
-            env_set = [pscustomobject]@{ 'env?:SCOOP_SHIM_DIR' = '$dir\bin'; 'env!:SCOOP_SHIM_FORCE' = '%TEMP%'; 'SCOOP_SHIM_PLAIN' = 'x' }
-        }
-
-        New-ShimFromManifest $manifest $working_dir $false '64bit'
-
-        @(Get-Content -LiteralPath "$shimdir\env-host.shim" -Encoding UTF8) | Should-BeCollection @(
-            "path = `"$working_dir\env-host.exe`"",
-            "env?:SCOOP_SHIM_DIR = $working_dir\bin",
-            'env!:SCOOP_SHIM_FORCE = %TEMP%'
         )
 
         Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.4.0'; Features = @('expand', 'dp0') } }

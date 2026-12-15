@@ -210,8 +210,7 @@ function New-Shim($Path, $Global, $Name, $Arg, $Env) {
     if ($Path -match '\.(exe|com)$') {
         # for programs with no awareness of any shell
         Rename-ShimOnConflict "$shim.shim" $Path
-        $template = Get-ShimTemplate
-        Copy-Item -LiteralPath $template "$shim.exe" -Force
+        Copy-Item -LiteralPath (Get-ShimTemplate) "$shim.exe" -Force
 
         Write-Output "path = `"$resolved_path`"" | Out-UTF8File "$shim.shim"
         $argLines = @($Arg) | Where-Object { $_ } | ForEach-Object { "args = $_" }
@@ -593,12 +592,11 @@ function Get-ShimEnvSet($Manifest, $Arch, $dir, $persist_dir, $Version = $null) 
     $entries = @($env_set.PSObject.Properties | ForEach-Object {
             $env_key = Split-ShimEnvKey $_.Name
             [pscustomobject]@{
-                Prefix     = $env_key.Prefix
-                Name       = $env_key.Name
-                Value      = $null
-                Raw        = $_.Value
-                ShimScoped = $env_key.ShimScoped
-                Feature    = $env_key.Feature
+                Prefix  = $env_key.Prefix
+                Name    = $env_key.Name
+                Value   = $null
+                Raw     = $_.Value
+                Feature = $env_key.Feature
             }
         })
     # resolved in dependency order from the manifest's own declarations, never from the shell

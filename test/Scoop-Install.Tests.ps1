@@ -791,26 +791,23 @@ Describe 'env_set' -Tag 'Scoop', 'Windows' {
         }
     }
 
-    It 'expands a declaration whose name repeats' {
+    It 'sorts all declarations before splitting them' {
         Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
-        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
+        $repeated = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
                 APP_ROOT        = 'global'
                 'env!:APP_ROOT' = '$env:APP_BASE\app'
                 APP_BASE        = '$dir'
             } }
 
-        @((Get-ShimEnvSplit $manifest '64bit' $TestDrive $TestDrive '1.0').Shim.Value) | Should-BeCollection @("$TestDrive\app")
-    }
+        @((Get-ShimEnvSplit $repeated '64bit' $TestDrive $TestDrive '1.0').Shim.Value) | Should-BeCollection @("$TestDrive\app")
 
-    It 'orders a value after what it reads through a shim entry' {
-        Mock Get-ShimFeatures { [pscustomobject]@{ Version = '0.6.1'; Features = @('env', 'env-force', 'expand', 'dp0') } }
-        $manifest = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
+        $through = @{ bin = @('env-host.exe'); env_set = [pscustomobject][ordered]@{
                 APP_CONFIG      = '$env:APP_HOME\config'
                 'env!:APP_HOME' = '%APP_ROOT%\home'
                 APP_ROOT        = '$dir'
             } }
 
-        (Get-ShimEnvSplit $manifest '64bit' $TestDrive $TestDrive '1.0').Env.Name | Should-BeCollection @('APP_ROOT', 'APP_CONFIG')
+        (Get-ShimEnvSplit $through '64bit' $TestDrive $TestDrive '1.0').Env.Name | Should-BeCollection @('APP_ROOT', 'APP_CONFIG')
     }
 
     It 'keeps values a shim line cannot hold in the environment' {
@@ -957,7 +954,7 @@ Describe 'env_rm' -Tag 'Scoop', 'Windows' {
         Mock Set-Content {}
     }
 
-    It 'removes only the entries env_set writes' {
+    It 'removes what env_set wrote' {
         $manifest = [PSCustomObject]@{ env_set = [PSCustomObject][ordered]@{
             'APP_ROOT'      = '$dir\app'
             'env!:APP_OPTS' = '--config $dir\config'
@@ -969,12 +966,9 @@ Describe 'env_rm' -Tag 'Scoop', 'Windows' {
         Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_ROOT' -and !$Value }
         Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'APP_OPTS' -and !$Value }
         Should-Invoke -CommandName Set-EnvVar -Times 0 -ParameterFilter { $Name -eq 'APP_HOME' }
-    }
 
-    It 'removes a self-referencing value older versions wrote' {
-        $manifest = [PSCustomObject]@{ env_set = [PSCustomObject]@{ PATH = '$env:PATH;$dir\bin' } }
-
-        env_rm $manifest 'C:\app' 'C:\persist' $false '64bit'
+        # older Scoop saved a self-referencing value, so it is still ours to remove
+        env_rm ([PSCustomObject]@{ env_set = [PSCustomObject]@{ PATH = '$env:PATH;$dir\bin' } }) 'C:\app' 'C:\persist' $false '64bit'
 
         Should-Invoke -CommandName Set-EnvVar -Times 1 -ParameterFilter { $Name -eq 'PATH' -and !$Value }
     }
