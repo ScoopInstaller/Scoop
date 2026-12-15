@@ -400,6 +400,42 @@ Describe 'restore_app' -Tag 'Scoop' {
     }
 }
 
+Describe 'Sync-Bucket' -Tag 'Scoop' {
+    BeforeEach {
+        $mainDir = Join-Path $TestDrive 'buckets\main'
+        Mock Find-BucketDirectory { $mainDir }
+        Mock Get-LocalBucket {}
+        Mock rm_bucket { 0 }
+        Mock add_bucket { 0 }
+        Mock info {}
+    }
+
+    AfterEach {
+        Remove-Item -Path $mainDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'does not add the main bucket back after the user removed it' {
+        # Act
+        Sync-Bucket
+
+        # Assert
+        Should-Invoke rm_bucket -Times 0
+        Should-Invoke add_bucket -Times 0
+    }
+
+    It 'converts a main bucket without git into a git repository' {
+        # Arrange
+        New-Item -Path $mainDir -ItemType Directory -Force | Out-Null
+
+        # Act
+        Sync-Bucket
+
+        # Assert
+        Should-Invoke rm_bucket -Times 1 -ParameterFilter { $name -eq 'main' }
+        Should-Invoke add_bucket -Times 1 -ParameterFilter { $name -eq 'main' }
+    }
+}
+
 Describe 'show_failed_apps' -Tag 'Scoop' {
     It 'should list the failed apps with their reason' {
         Mock error {}
