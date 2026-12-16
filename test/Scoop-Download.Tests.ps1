@@ -26,6 +26,34 @@ Describe 'Test-Aria2Enabled' -Tag 'Scoop' {
     }
 }
 
+Describe 'Invoke-CachedAria2Download' -Tag 'Scoop' {
+    BeforeAll {
+        Set-Item -Path function:script:url -Value { param($manifest) $manifest.url }
+    }
+
+    AfterAll {
+        Remove-Item -Path function:script:url
+    }
+
+    It 'restores the previous console encoding when the aria2 command throws' {
+        $cachedir = $TestDrive
+        $scoopConfig = @{ proxy = 'none' }
+        $manifest = @{ url = 'https://example.org/test.zip' }
+        $helperPath = Join-Path $TestDrive 'aria2.ps1'
+        Set-Content -LiteralPath $helperPath -Value 'throw "aria2 stopped at code page $([Console]::OutputEncoding.CodePage)"'
+        Mock Get-HelperPath { $helperPath }
+
+        $encoding = [Console]::OutputEncoding
+        try {
+            [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(437)
+            { Invoke-CachedAria2Download 'test' '1' $manifest '64bit' $TestDrive } | Should-Throw '*aria2 stopped at code page 65001*'
+            [Console]::OutputEncoding.CodePage | Should-Be 437
+        } finally {
+            [Console]::OutputEncoding = $encoding
+        }
+    }
+}
+
 Describe 'New-DownloadRequest Accept header' -Tag 'Scoop' {
     BeforeAll {
         Mock Get-UserAgent { 'Scoop-Test' }
