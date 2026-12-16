@@ -305,6 +305,10 @@
                             "description": "Check the newest release marked as prerelease",
                             "type": "boolean"
                         },
+                        "gitlab": {
+                            "format": "uri",
+                            "type": "string"
+                        },
                         "re": {
                             "format": "regex",
                             "type": "string",
