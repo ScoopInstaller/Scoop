@@ -163,6 +163,7 @@ function install_version($app, $manifest, $version, $architecture, $global, $buc
             return
         }
         ensure_install_dir_not_in_path $dir $global
+        $null = Get-ShimEnvSplit $manifest $architecture $dir $persist_dir $version -Validate
         $dir = link_current $dir
         $linked = $true
         link_app $manifest $dir $original_dir $persist_dir $global $architecture
@@ -356,11 +357,19 @@ function unlink_current($versiondir) {
 
 # The caller links 'current' first, so $dir is the linked directory.
 function link_app($manifest, $dir, $original_dir, $persist_dir, $global, $architecture) {
-    New-ShimFromManifest $manifest $dir $global $architecture
+    $version = Split-Path $original_dir -Leaf
+    $env_set = arch_specific 'env_set' $manifest $architecture
+    if ($env_set -and (arch_specific 'shortcuts' $manifest $architecture)) {
+        $dp0 = $env_set | Get-Member -MemberType NoteProperty | Where-Object { $env_set.$($_.Name) -match '%~dp0' }
+        if ($dp0) {
+            warn "Start-menu shortcuts launch the executable directly and do not receive shim-only '%~dp0' environment values; use '`$dir' for a value needed by shortcuts."
+        }
+    }
+    env_set $manifest $dir $persist_dir $global $architecture $version
+    New-ShimFromManifest $manifest $dir $global $architecture $persist_dir $version
     create_startmenu_shortcuts $manifest $dir $global $architecture
     install_psmodule $manifest $dir $global
-    env_set $manifest $global $architecture
-    env_add_path $manifest $dir $persist_dir $global $architecture
+    env_add_path $manifest $dir $persist_dir $global $architecture $version
     # unlink all potential old link before re-persisting
     unlink_persist_data $manifest $original_dir
     # persist data
@@ -369,6 +378,7 @@ function link_app($manifest, $dir, $original_dir, $persist_dir, $global, $archit
 }
 
 function unlink_app($app, $manifest, $dir, $persist_dir, $global, $architecture) {
+    $version = Split-Path $dir -Leaf
     Remove-ShimFromManifest $app $manifest $global $architecture
     rm_startmenu_shortcuts $manifest $global $architecture
     # If a junction was used during install, that will have been used
@@ -376,8 +386,8 @@ function unlink_app($app, $manifest, $dir, $persist_dir, $global, $architecture)
     # directory.
     $refdir = unlink_current $dir
     uninstall_psmodule $manifest $refdir $global
-    env_rm_path $manifest $refdir $persist_dir $global $architecture
-    env_rm $manifest $global $architecture
+    env_rm_path $manifest $refdir $persist_dir $global $architecture $version
+    env_rm $manifest $refdir $persist_dir $global $architecture $version
     # unlink all potential old link before doing recursive Remove-Item
     unlink_persist_data $manifest $dir
 }
@@ -413,36 +423,39 @@ function find_dir_or_subdir($path, $dir) {
     return [string]::join(';', $fixed), $removed
 }
 
-function expand_vars($str, $dir, $persist_dir) {
-    if ($str -match '^\$') { $expanded = $ExecutionContext.InvokeCommand.ExpandString($str) }
+function expand_vars($str, $dir, $persist_dir, $version, $known) {
+    if ($str -match '^\$') {
+        $expanded = Expand-ShimEnvValue $str $version $dir $persist_dir $known
+        # an expression outside the known set stayed literal, and a literal is not a path
+        if (![System.IO.Path]::IsPathRooted($expanded)) { return }
+    }
     elseif ($str -match '^%') { return }
     elseif ([System.IO.Path]::IsPathRooted($str)) { $expanded = $str }
     else { $expanded = Join-Path $dir $str | Get-AbsolutePath }
     if ((is_in_dir $dir $expanded) -or (is_in_dir $persist_dir $expanded)) { $expanded }
 }
 
-function env_paths($manifest, $dir, $persist_dir, $arch) {
+function env_paths($manifest, $dir, $persist_dir, $arch, $version = $null) {
     $env_add_path = arch_specific 'env_add_path' $manifest $arch
     if (!$env_add_path) { return }
     $dir = $dir.TrimEnd('\')
-    $env_set = arch_specific 'env_set' $manifest $arch
-    $names = if ($env_set) { @($env_set | Get-Member -MemberType NoteProperty | ForEach-Object { $_.Name }) } else { @() }
+    $values = @{}
+    Get-ShimEnvSet $manifest $arch $dir $persist_dir $version | ForEach-Object { $values[$_.Name] = $_.Value }
     $env_add_path.Where({ $_ }).ForEach({
         $item = $_
         if ($item -match '^%(.+)%$') {
             $name = $Matches[1]
-            if ($name -in $names) {
-                $expanded = $ExecutionContext.InvokeCommand.ExpandString($env_set.$name)
-                if ((is_in_dir $dir $expanded) -or (is_in_dir $persist_dir $expanded)) { $expanded }
+            if ($values.ContainsKey($name)) {
+                if ((is_in_dir $dir $values[$name]) -or (is_in_dir $persist_dir $values[$name])) { $values[$name] }
             }
         } else {
-            expand_vars $item $dir $persist_dir
+            expand_vars $item $dir $persist_dir $version $values
         }
     }).Where({ $_ })
 }
 
-function env_add_path($manifest, $dir, $persist_dir, $global, $arch) {
-    $path = env_paths $manifest $dir $persist_dir $arch
+function env_add_path($manifest, $dir, $persist_dir, $global, $arch, $version = $null) {
+    $path = env_paths $manifest $dir $persist_dir $arch $version
     if ($path) {
         if (get_config USE_ISOLATED_PATH) {
             # %SCOOP_PATH% is expanded from the process value, keep it in sync with the stored one
@@ -458,35 +471,34 @@ function env_add_path($manifest, $dir, $persist_dir, $global, $arch) {
     }
 }
 
-function env_rm_path($manifest, $dir, $persist_dir, $global, $arch) {
-    $path = env_paths $manifest $dir $persist_dir $arch
+function env_rm_path($manifest, $dir, $persist_dir, $global, $arch, $version = $null) {
+    $path = env_paths $manifest $dir $persist_dir $arch $version
     if ($path) {
         Remove-Path -Path $path -Global:$global # TODO: Remove after forced isolating Scoop path
         Remove-Path -Path $path -TargetEnvVar $scoopPathEnvVar -Global:$global
     }
 }
 
-function env_set($manifest, $global, $arch) {
-    $env_set = arch_specific 'env_set' $manifest $arch
-    if ($env_set) {
-        $env_set | Get-Member -MemberType NoteProperty | ForEach-Object {
-            $name = $_.Name
-            $val = $ExecutionContext.InvokeCommand.ExpandString($env_set.$($name))
-            Write-Output "Setting $(if ($global) {'system'} else {'user'}) environment variable: $([char]0x1b)[34m$name$([char]0x1b)[0m = $([char]0x1b)[35m$val$([char]0x1b)[0m"
-            Set-EnvVar -Name $name -Value $val -Global:$global
-            Set-Content env:\$name $val
-        }
+function env_set($manifest, $dir, $persist_dir, $global, $arch, $version = $null) {
+    if ($null -eq $version) { $version = $manifest.version }
+    $split = Get-ShimEnvSplit $manifest $arch $dir $persist_dir $version -Validate
+    foreach ($entry in $split.Unsaved) {
+        warn "'$($entry.Name)' is not saved: its value uses '%~dp0', which only a shim can resolve."
+    }
+    foreach ($entry in $split.Env) {
+        Write-Output "Setting $(if ($global) { 'system' } else { 'user' }) environment variable: $([char]0x1b)[34m$($entry.Name)$([char]0x1b)[0m = $([char]0x1b)[35m$($entry.Value)$([char]0x1b)[0m"
+        # '%VAR%' is stored as written: the registry expands it at process start
+        Set-EnvVar -Name $entry.Name -Value $entry.Value -Global:$global
+        Set-Content "env:\$($entry.Name)" ([Environment]::ExpandEnvironmentVariables($entry.Value))
     }
 }
-function env_rm($manifest, $global, $arch) {
-    $env_set = arch_specific 'env_set' $manifest $arch
-    if ($env_set) {
-        $env_set | Get-Member -MemberType NoteProperty | ForEach-Object {
-            $name = $_.Name
-            Write-Output "Removing $(if ($global) {'system'} else {'user'}) environment variable: $([char]0x1b)[34m$name$([char]0x1b)[0m"
-            Set-EnvVar -Name $name -Value $null -Global:$global
-            if (Test-Path env:\$name) { Remove-Item env:\$name }
-        }
+
+function env_rm($manifest, $dir, $persist_dir, $global, $arch, $version = $null) {
+    # only what 'env_set' writes, not a value that lives in the shim
+    foreach ($entry in @(Get-ShimEnvSplit $manifest $arch $dir $persist_dir $version).Env) {
+        Write-Output "Removing $(if ($global) {'system'} else {'user'}) environment variable: $([char]0x1b)[34m$($entry.Name)$([char]0x1b)[0m"
+        Set-EnvVar -Name $entry.Name -Value $null -Global:$global
+        if (Test-Path "env:\$($entry.Name)") { Remove-Item "env:\$($entry.Name)" }
     }
 }
 
