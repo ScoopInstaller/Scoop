@@ -230,10 +230,12 @@ Describe 'check_hash' -Tag 'Scoop' {
 Describe 'Invoke-CachedAria2Download' -Tag 'Scoop' {
     BeforeAll {
         Set-Item -Path function:script:url -Value { param($manifest, $arch) arch_specific 'url' $manifest $arch }
+        # Mock needs a real command to replace; a 'function' statement would trip the linter.
+        Set-Item -Path function:script:Invoke-MockAria2 -Value { $global:LASTEXITCODE = 0 }
     }
 
     AfterAll {
-        Remove-Item -Path function:script:url -ErrorAction Ignore
+        Remove-Item -Path function:script:url, function:script:Invoke-MockAria2 -ErrorAction Ignore
     }
 
     BeforeEach {
@@ -242,6 +244,7 @@ Describe 'Invoke-CachedAria2Download' -Tag 'Scoop' {
         New-Item -ItemType Directory -Path $cachedir, $script:targetDir -Force | Out-Null
         $script:bucket = 'local'
         $script:fallbackEnabled = $true
+        $global:LASTEXITCODE = 0
 
         Mock error {}
         Mock warn {}
@@ -259,6 +262,7 @@ Describe 'Invoke-CachedAria2Download' -Tag 'Scoop' {
     }
 
     AfterEach {
+        $global:LASTEXITCODE = 0
     }
 
     It 'downloads a file:// URL without invoking aria2' {
@@ -291,16 +295,12 @@ Describe 'Invoke-CachedAria2Download' -Tag 'Scoop' {
         $remoteCached = cache_path 'mixedapp' '1.0' $remoteUrl
 
         $capturedInput = Join-Path $TestDrive 'captured-urls.txt'
-        $mockAria2 = Join-Path $TestDrive 'mock-aria2.cmd'
-        $cmdContent = @(
-            '@echo off'
-            "copy /y `"$cachedir\mixedapp.txt`" `"$capturedInput`" >nul"
-            "copy /y `"$remoteSrc`" `"$remoteCached`" >nul"
-            'exit /b 0'
-        ) -join "`r`n"
-        [IO.File]::WriteAllText($mockAria2, $cmdContent)
-
-        Mock Get-HelperPath { $mockAria2 }
+        Mock Get-HelperPath { 'Invoke-MockAria2' }
+        Mock Invoke-MockAria2 {
+            [IO.File]::Copy((Join-Path $cachedir 'mixedapp.txt'), $capturedInput, $true)
+            [IO.File]::Copy($remoteSrc, $remoteCached, $true)
+            $global:LASTEXITCODE = 0
+        }
 
         $manifest = [PSCustomObject]@{
             version = '1.0'
@@ -338,9 +338,8 @@ Describe 'Invoke-CachedAria2Download' -Tag 'Scoop' {
     }
 
     It 'does not hash a non-existent file when aria2 exits 0 without downloading' {
-        $mockAria2 = Join-Path $TestDrive 'noop-aria2.cmd'
-        [IO.File]::WriteAllText($mockAria2, "@echo off`r`nexit /b 0")
-        Mock Get-HelperPath { $mockAria2 }
+        Mock Get-HelperPath { 'Invoke-MockAria2' }
+        Mock Invoke-MockAria2 { $global:LASTEXITCODE = 0 }
         Mock check_hash { throw 'check_hash should not be invoked' }
 
         $manifest = [PSCustomObject]@{
@@ -356,9 +355,8 @@ Describe 'Invoke-CachedAria2Download' -Tag 'Scoop' {
     }
 
     It 'does not hash a non-existent file when aria2 and fallback both fail' {
-        $mockAria2 = Join-Path $TestDrive 'fail-aria2.cmd'
-        [IO.File]::WriteAllText($mockAria2, "@echo off`r`nexit /b 3")
-        Mock Get-HelperPath { $mockAria2 }
+        Mock Get-HelperPath { 'Invoke-MockAria2' }
+        Mock Invoke-MockAria2 { $global:LASTEXITCODE = 3 }
         Mock Invoke-CachedDownload { throw '404 Not Found' }
         Mock check_hash { throw 'check_hash should not be invoked' }
 
@@ -386,9 +384,8 @@ Describe 'Invoke-CachedAria2Download' -Tag 'Scoop' {
         $remoteHash = (Get-FileHash -Path $remoteTmp -Algorithm SHA256).Hash.ToLower()
         $remoteUrl = 'https://example.com/remote-fb.zip'
 
-        $mockAria2 = Join-Path $TestDrive 'fail-aria2-fb.cmd'
-        [IO.File]::WriteAllText($mockAria2, "@echo off`r`nexit /b 3")
-        Mock Get-HelperPath { $mockAria2 }
+        Mock Get-HelperPath { 'Invoke-MockAria2' }
+        Mock Invoke-MockAria2 { $global:LASTEXITCODE = 3 }
         Mock Start-Download -ParameterFilter { $url -eq $fileUrl } {
             [IO.File]::WriteAllBytes($to, [IO.File]::ReadAllBytes($localSrc))
         }
@@ -435,6 +432,7 @@ Describe 'Invoke-ScoopDownload' -Tag 'Scoop' {
     }
 
     AfterEach {
+        $global:LASTEXITCODE = 0
     }
 
     It 'downloads a file:// URL even when aria2 is enabled' {
