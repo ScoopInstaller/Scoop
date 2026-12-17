@@ -120,13 +120,47 @@ function Sync-Bucket {
     $mainBucketDir = Find-BucketDirectory 'main' -Root
     if ((Test-Path $mainBucketDir) -and !(Test-Path (Join-Path $mainBucketDir '.git'))) {
         info "Converting 'main' bucket to git repo..."
-        $status = rm_bucket 'main'
-        if ($status -ne 0) {
-            abort "Failed to remove local 'main' bucket."
+        # Remove the old bucket last, so that a failed conversion does not lose it
+        $newdir = "$scoopdir\main-bucket.new"
+        $olddir = "$scoopdir\main-bucket.old"
+        $newdir, $olddir | Where-Object { Test-Path $_ } | Remove-Item -Recurse -Force
+        Invoke-Git -ArgumentList @('clone', '-q', '--no-checkout', (known_bucket_repo 'main'), $newdir)
+        # With a proxy, Invoke-Git runs the clone in a job that does not set $LASTEXITCODE. So check
+        # out with git itself: this fails when the clone or the checkout failed.
+        $git = Get-HelperPath -Helper Git
+        & $git -C $newdir reset --hard -q
+
+        $converted = $false
+        if ($LASTEXITCODE -eq 0 -and (Test-Path "$newdir\.git")) {
+            # Another program, such as a virus scanner, can lock the files for a moment
+            foreach ($attempt in 1..5) {
+                try {
+                    [System.IO.Directory]::Move($mainBucketDir, $olddir)
+                    [System.IO.Directory]::Move($newdir, $mainBucketDir)
+                    $converted = $true
+                    break
+                } catch {
+                    if (!(Test-Path $mainBucketDir)) {
+                        [System.IO.Directory]::Move($olddir, $mainBucketDir)
+                    }
+                    if ($attempt -lt 5) {
+                        Start-Sleep -Milliseconds 500
+                    } else {
+                        warn $_.Exception.Message
+                    }
+                }
+            }
         }
-        $status = add_bucket 'main' (known_bucket_repo 'main')
-        if ($status -ne 0) {
-            abort "Failed to add remote 'main' bucket."
+
+        if ($converted) {
+            Remove-Item $olddir -Recurse -Force
+            if (get_config USE_SQLITE_CACHE) {
+                info 'Updating cache...'
+                Remove-ScoopDBItem -Bucket 'main'
+                Set-ScoopDB -Path (Get-BucketManifestFiles 'main').FullName
+            }
+        } else {
+            warn "Failed to convert the 'main' bucket. It is kept, but not updated."
         }
     }
 
