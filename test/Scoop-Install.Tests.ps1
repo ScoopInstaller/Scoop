@@ -477,6 +477,172 @@ Describe 'restore_app' -Tag 'Scoop' {
 
 }
 
+Describe 'Sync-Bucket' -Tag 'Scoop', 'Windows' {
+    BeforeEach {
+        # With a proxy, Invoke-Git also takes a 'clone' in the path for the git command
+        $scoopdir = Join-Path $TestDrive "clone\$([guid]::NewGuid())"
+        $bucketsdir = "$scoopdir\buckets"
+        $mainDir = "$bucketsdir\main"
+        New-Item -Path "$mainDir\bucket" -ItemType Directory -Force | Out-Null
+        Set-Content -Path "$mainDir\bucket\old.json" -Value '{}'
+
+        $remote = "$scoopdir\remote"
+        New-Item -Path "$remote\bucket" -ItemType Directory -Force | Out-Null
+        Set-Content -Path "$remote\bucket\new.json" -Value '{}'
+        git -C $remote init -q
+        git -C $remote add bucket/new.json
+        git -C $remote -c user.name=test -c user.email=test@example.com commit -q -m init
+        $mainRepo = ([uri]$remote).AbsoluteUri
+
+        Mock known_bucket_repo { $mainRepo }
+        Mock get_config {}
+        Mock Get-LocalBucket {}
+        Mock info {}
+        Mock success {}
+        Mock warn {}
+        Mock error {}
+    }
+
+    It 'does not add the main bucket back after the user removed it' {
+        # Arrange
+        Remove-Item -Path $mainDir -Recurse -Force
+
+        # Act
+        Sync-Bucket
+
+        # Assert
+        Test-Path $mainDir | Should-BeFalse
+    }
+
+    It 'keeps a main bucket without git when its repository cannot be cloned' {
+        # Arrange
+        $mainRepo = ([uri]"$scoopdir\missing").AbsoluteUri
+
+        # Act
+        Sync-Bucket
+
+        # Assert
+        Test-Path "$mainDir\bucket\old.json" | Should-BeTrue
+        Should-Invoke warn -Times 1 -Exactly
+    }
+
+    It 'keeps a main bucket without git when the checkout of the clone fails <when>' -ForEach @(
+        @{ when = 'without a proxy'; proxy = $null }
+        @{ when = 'with a proxy'; proxy = 'localhost:8080' }
+    ) {
+        # Arrange: a required filter that fails leaves a clone with .git but without files
+        Set-Content -Path "$remote\.gitattributes" -Value '*.json filter=broken'
+        git -C $remote add .gitattributes
+        git -C $remote -c user.name=test -c user.email=test@example.com commit -q -m attributes
+        $env:GIT_CONFIG_COUNT = '2'
+        $env:GIT_CONFIG_KEY_0 = 'filter.broken.smudge'
+        $env:GIT_CONFIG_VALUE_0 = 'false'
+        $env:GIT_CONFIG_KEY_1 = 'filter.broken.required'
+        $env:GIT_CONFIG_VALUE_1 = 'true'
+        Mock get_config { $proxy } -ParameterFilter { $name -eq 'PROXY' }
+
+        # Act
+        try {
+            Sync-Bucket
+        } finally {
+            Remove-Item Env:GIT_CONFIG_*
+        }
+
+        # Assert
+        Test-Path "$mainDir\bucket\old.json" | Should-BeTrue
+        Should-Invoke warn -Times 1 -Exactly
+    }
+
+    It 'keeps a main bucket without git when another program locks <what>' -ForEach @(
+        @{ what = 'the old bucket'; file = 'buckets\main\bucket\old.json' }
+        @{ what = 'the clone'; file = 'main-bucket.new\.git\config' }
+    ) {
+        # Arrange: lock the file as soon as it exists when Sync-Bucket looks for git
+        $lock = @{}
+        Mock Get-HelperPath {
+            if (!$lock.file -and (Test-Path "$scoopdir\$file")) {
+                $lock.file = [System.IO.File]::Open("$scoopdir\$file", 'Open', 'Read', 'ReadWrite')
+            }
+            (Get-Command git -CommandType Application | Select-Object -First 1).Source
+        }
+        Mock Start-Sleep {}
+
+        # Act
+        try {
+            Sync-Bucket
+        } finally {
+            $lock.file.Dispose()
+        }
+
+        # Assert
+        Test-Path "$mainDir\bucket\old.json" | Should-BeTrue
+        Should-Invoke warn -Times 1 -Exactly -ParameterFilter { $msg -like '*It is kept*' }
+    }
+
+    It 'replaces a main bucket without git when another program locks the clone only for a moment' {
+        # Arrange: lock a file of the clone, and release it when Sync-Bucket waits
+        $file = 'main-bucket.new\.git\config'
+        $lock = @{}
+        Mock Get-HelperPath {
+            if (!$lock.file -and (Test-Path "$scoopdir\$file")) {
+                $lock.file = [System.IO.File]::Open("$scoopdir\$file", 'Open', 'Read', 'ReadWrite')
+            }
+            (Get-Command git -CommandType Application | Select-Object -First 1).Source
+        }
+        Mock Start-Sleep { $lock.file.Dispose() }
+
+        # Act
+        try {
+            Sync-Bucket
+        } finally {
+            $lock.file.Dispose()
+        }
+
+        # Assert
+        Test-Path "$mainDir\bucket\new.json" | Should-BeTrue
+        Should-Invoke warn -Times 0 -Exactly
+    }
+
+    It 'replaces a main bucket without git with a clone of its repository' {
+        # Act
+        Sync-Bucket
+
+        # Assert
+        Test-Path "$mainDir\.git" | Should-BeTrue
+        Test-Path "$mainDir\bucket\new.json" | Should-BeTrue
+        Test-Path "$mainDir\bucket\old.json" | Should-BeFalse
+        (Get-ChildItem $scoopdir).Name | Should-BeCollection @('buckets', 'remote')
+    }
+
+    It 'replaces a main bucket without git although an interrupted update left a partial clone' {
+        # Arrange
+        New-Item -Path "$scoopdir\main-bucket.new\.git" -ItemType Directory -Force | Out-Null
+
+        # Act
+        Sync-Bucket
+
+        # Assert
+        Test-Path "$mainDir\bucket\new.json" | Should-BeTrue
+        Test-Path "$scoopdir\main-bucket.new" | Should-BeFalse
+    }
+
+    It 'updates the app cache with the cloned manifests' {
+        # Arrange
+        function Set-ScoopDB($Path) {}
+        function Remove-ScoopDBItem($Bucket) {}
+        Mock Set-ScoopDB {}
+        Mock Remove-ScoopDBItem {}
+        Mock get_config { $true } -ParameterFilter { $name -eq 'USE_SQLITE_CACHE' }
+
+        # Act
+        Sync-Bucket
+
+        # Assert
+        Should-Invoke Remove-ScoopDBItem -Times 1 -Exactly -ParameterFilter { $Bucket -eq 'main' }
+        Should-Invoke Set-ScoopDB -Times 1 -Exactly -ParameterFilter { $Path -eq "$mainDir\bucket\new.json" }
+    }
+}
+
 Describe 'show_failed_apps' -Tag 'Scoop' {
     It 'should list the failed apps with their reason' {
         Mock error {}
