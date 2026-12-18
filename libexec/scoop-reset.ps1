@@ -92,10 +92,19 @@ $apps | ForEach-Object {
     $deps.Where({ !(installed $_) }) | ForEach-Object { install_app $_ $architecture $global $suggested $failed }
     if (report_failed_deps $manifest $app $app_key $failed) { return }
 
+    # the old version wired everything with its own directory, architecture and version
+    $old_version = Select-CurrentVersion -AppName $app -Global:$global
+    $old_manifest = installed_manifest $app $old_version $global
+    $old_ref = currentdir $app $global
+    $old_info = install_info $app $old_version $global
+    $old_arch = if ($old_info.architecture) { $old_info.architecture } else { $architecture }
     $dir = link_current $dir
     # unset all potential old env before re-adding
-    env_rm_path $manifest $dir $persist_dir $global $architecture
-    env_rm $manifest $global $architecture
+    $requested = $version
+    $version = $old_version
+    env_rm_path $old_manifest $old_ref $persist_dir $global $old_arch $version
+    env_rm $old_manifest $old_ref $persist_dir $global $old_arch $version
+    $version = $requested
     link_app $manifest $dir $original_dir $persist_dir $global $architecture
 }
 

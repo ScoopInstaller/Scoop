@@ -237,25 +237,26 @@ function remove_obsolete_wiring($ctx, $old_manifest, $new_manifest) {
     $old_dir = if ($ctx.renamed_from) { versiondir $ctx.renamed_from (Split-Path $ctx.dir -Leaf) $ctx.global } else { $ctx.dir }
     $old_current = "$(Split-Path $old_dir)\current"
     $old_persist_dir = if ($ctx.renamed_from) { persistdir $ctx.renamed_from $ctx.global } else { $ctx.persist_dir }
-    $paths = @(env_paths $new_manifest $current $ctx.persist_dir $ctx.new_architecture)
-    # the old paths were expanded with the version directory, a nightly manifest keeps the name 'nightly'
-    $version = Split-Path $ctx.dir -Leaf
+    $version = $ctx.version
+    $old_version = Split-Path $old_dir -Leaf
+    $paths = @(env_paths $new_manifest $current $ctx.persist_dir $ctx.new_architecture $version)
     if (get_config NO_JUNCTION) {
         # without junctions the paths point at the version directory
-        $removed = @(env_paths $old_manifest $old_dir $old_persist_dir $ctx.architecture)
+        $removed = @(env_paths $old_manifest $old_dir $old_persist_dir $ctx.architecture $old_version)
     } else {
-        $removed = @(env_paths $old_manifest $old_current $old_persist_dir $ctx.architecture) | Where-Object { $_ -notin $paths }
+        $removed = @(env_paths $old_manifest $old_current $old_persist_dir $ctx.architecture $old_version) | Where-Object { $_ -notin $paths }
     }
     if ($removed) {
         Remove-Path -Path $removed -Global:$ctx.global
         Remove-Path -Path $removed -TargetEnvVar $scoopPathEnvVar -Global:$ctx.global
     }
 
-    $names = @((arch_specific 'env_set' $new_manifest $ctx.new_architecture).PSObject.Properties.Name)
-    $removed = @((arch_specific 'env_set' $old_manifest $ctx.architecture).PSObject.Properties.Name) | Where-Object { $_ -notin $names }
-    foreach ($var in $removed) {
-        Set-EnvVar -Name $var -Value $null -Global:$ctx.global
-        Remove-Item "env:\$var" -ErrorAction SilentlyContinue
+    # the old values were expanded with whichever directory the old version was linked at
+    $old_ref = if (get_config NO_JUNCTION) { $old_dir } else { $old_current }
+    $kept = @((Get-ShimEnvSplit $new_manifest $ctx.new_architecture $current $ctx.persist_dir $version).Env | ForEach-Object { $_.Name })
+    foreach ($entry in @((Get-ShimEnvSplit $old_manifest $ctx.architecture $old_ref $old_persist_dir $old_version).Env | Where-Object { $_.Name -and $_.Name -notin $kept })) {
+        Set-EnvVar -Name $entry.Name -Value $null -Global:$ctx.global
+        Remove-Item "env:\$($entry.Name)" -ErrorAction SilentlyContinue
     }
 
     if ($old_manifest.psmodule.name -and $old_manifest.psmodule.name -ne $new_manifest.psmodule.name) {
@@ -397,6 +398,7 @@ function switch_version($ctx) {
         if (report_failed_deps $installed $app $app_key $failed) { return }
     }
     $ctx.new_architecture = $installed_architecture
+    $null = Get-ShimEnvSplit $installed $installed_architecture $installed_dir $ctx.persist_dir $version -Validate
     try {
         Write-Host "Switching '$app' ($old_version -> $version)"
         remove_obsolete_wiring $ctx $old_manifest $installed
@@ -410,6 +412,7 @@ function switch_version($ctx) {
         $installed_ctx = [PSCustomObject]@{
             app              = $app
             dir              = $installed_dir
+            version          = $ctx.old_version
             persist_dir      = $ctx.persist_dir
             global           = $global
             architecture     = $installed_architecture
