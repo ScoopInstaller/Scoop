@@ -443,28 +443,32 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
 
         # Set console output encoding to UTF8 for non-ASCII characters printing
         $oriConsoleEncoding = [Console]::OutputEncoding
-        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
+        try {
+            [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
 
-        Invoke-Command ([scriptblock]::Create($aria2)) | ForEach-Object {
-            # Skip blank lines
-            if ([String]::IsNullOrWhiteSpace($_)) { return }
+            Invoke-Command ([scriptblock]::Create($aria2)) | ForEach-Object {
+                # Skip blank lines
+                if ([String]::IsNullOrWhiteSpace($_)) { return }
 
-            # Prevent potential overlapping of text when one line is shorter
-            $len = $Host.UI.RawUI.WindowSize.Width - $_.Length - 20
-            $blank = if ($len -gt 0) { ' ' * $len } else { '' }
-            $color = 'Gray'
+                # Prevent potential overlapping of text when one line is shorter
+                $len = $Host.UI.RawUI.WindowSize.Width - $_.Length - 20
+                $blank = if ($len -gt 0) { ' ' * $len } else { '' }
+                $color = 'Gray'
 
-            if ($_.StartsWith('(OK):')) {
-                $noNewLine = $true
-                $color = 'Green'
-            } elseif ($_.StartsWith('[') -and $_.EndsWith(']')) {
-                $noNewLine = $true
-                $color = 'Cyan'
-            } elseif ($_.StartsWith('Download Results:')) {
-                $noNewLine = $false
+                if ($_.StartsWith('(OK):')) {
+                    $noNewLine = $true
+                    $color = 'Green'
+                } elseif ($_.StartsWith('[') -and $_.EndsWith(']')) {
+                    $noNewLine = $true
+                    $color = 'Cyan'
+                } elseif ($_.StartsWith('Download Results:')) {
+                    $noNewLine = $false
+                }
+
+                Write-Host "`rDownload: $_$blank" -ForegroundColor $color -NoNewline:$noNewLine
             }
-
-            Write-Host "`rDownload: $_$blank" -ForegroundColor $color -NoNewline:$noNewLine
+        } finally {
+            [Console]::OutputEncoding = $oriConsoleEncoding
         }
         Write-Host ''
 
@@ -503,9 +507,6 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
             Remove-Item $urlstxt -Force -ErrorAction SilentlyContinue
             Remove-Item "$($data.$url.source).aria2*" -Force -ErrorAction SilentlyContinue
         }
-
-        # Revert console encoding
-        [Console]::OutputEncoding = $oriConsoleEncoding
     }
 
     foreach ($url in $urls) {
