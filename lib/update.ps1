@@ -116,7 +116,9 @@ function Sync-Bucket {
     )
     Write-Host 'Updating Buckets...'
 
-    if (!(Test-Path (Join-Path (Find-BucketDirectory 'main' -Root) '.git'))) {
+    # A removed main bucket stays removed; only a main bucket without git is converted
+    $mainBucketDir = Find-BucketDirectory 'main' -Root
+    if ((Test-Path $mainBucketDir) -and !(Test-Path (Join-Path $mainBucketDir '.git'))) {
         info "Converting 'main' bucket to git repo..."
         $status = rm_bucket 'main'
         if ($status -ne 0) {
