@@ -93,6 +93,22 @@ function Split-PathLikeEnvVar {
     }
 }
 
+function Test-PathMissingInEnvVar {
+    param(
+        [string[]]$Pattern,
+        [string]$Path
+    )
+
+    # True if any entry of $Pattern has no match in $Path
+    foreach ($p in $Pattern.Split(';', [System.StringSplitOptions]::RemoveEmptyEntries)) {
+        $inPath, $null = Split-PathLikeEnvVar $p $Path
+        if (!$inPath) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Add-Path {
     param(
         [string[]]$Path,
@@ -103,8 +119,9 @@ function Add-Path {
     )
 
     # future sessions
-    $inPath, $strippedPath = Split-PathLikeEnvVar $Path (Get-EnvVar -Name $TargetEnvVar -Global:$Global)
-    if (!$inPath -or $Force) {
+    $envValue = Get-EnvVar -Name $TargetEnvVar -Global:$Global
+    $null, $strippedPath = Split-PathLikeEnvVar $Path $envValue
+    if ($Force -or (Test-PathMissingInEnvVar $Path $envValue)) {
         if (!$Quiet) {
             $Path | ForEach-Object {
                 Write-Host "Adding $(friendly_path $_) to $(if ($Global) {'global'} else {'your'}) path."
@@ -114,8 +131,8 @@ function Add-Path {
     }
     # current session
     $sessionPath = @($Path) | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) }
-    $inPath, $strippedPath = Split-PathLikeEnvVar $sessionPath $env:PATH
-    if (!$inPath -or $Force) {
+    $null, $strippedPath = Split-PathLikeEnvVar $sessionPath $env:PATH
+    if ($Force -or (Test-PathMissingInEnvVar $sessionPath $env:PATH)) {
         $env:PATH = (@($sessionPath) + $strippedPath) -join ';'
     }
 }
