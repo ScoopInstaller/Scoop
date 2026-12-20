@@ -45,6 +45,7 @@
 - **update:** Restore the old version when an update fails ([#6810](https://github.com/ScoopInstaller/Scoop/issues/6810))
 - **update:** Run `pre_uninstall` before the running process check ([#6841](https://github.com/ScoopInstaller/Scoop/issues/6841))
 - **checkver:** Reject invalid versions before manifest update ([#6864](https://github.com/ScoopInstaller/Scoop/issues/6864))
+- **system:** Publish env changes without blocking on unresponsive windows ([#6706](https://github.com/ScoopInstaller/Scoop/issues/6706))
 
 ### Code Refactoring
 

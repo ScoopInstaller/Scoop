@@ -3,27 +3,27 @@
 ## Environment Variables
 
 function Publish-EnvVar {
-    if (-not ('Win32.ScoopEnvMethods' -as [Type])) {
-        Add-Type -Namespace Win32 -Name ScoopEnvMethods -MemberDefinition @'
+    # A new type name, so a session that already loaded the old
+    # 'Win32.ScoopEnvMethods' (with only SendMessageTimeout) gets this declaration.
+    if (-not ('Win32.ScoopEnvNotifyMethods' -as [Type])) {
+        Add-Type -Namespace Win32 -Name ScoopEnvNotifyMethods -MemberDefinition @'
 [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-public static extern IntPtr SendMessageTimeout(
-    IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
-    uint fuFlags, uint uTimeout, out UIntPtr lpdwResult
+public static extern bool SendNotifyMessage(
+    IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam
 );
 '@
     }
 
     $HWND_BROADCAST = [IntPtr] 0xffff
     $WM_SETTINGCHANGE = 0x1a
-    $result = [UIntPtr]::Zero
 
-    [Win32.ScoopEnvMethods]::SendMessageTimeout($HWND_BROADCAST,
+    # With HWND_BROADCAST, SendMessageTimeout waits up to the timeout for every
+    # top-level window, so a few unresponsive windows can stall scoop for minutes.
+    # SendNotifyMessage returns as soon as each message is posted.
+    [Win32.ScoopEnvNotifyMethods]::SendNotifyMessage($HWND_BROADCAST,
         $WM_SETTINGCHANGE,
         [UIntPtr]::Zero,
-        'Environment',
-        2,
-        5000,
-        [ref] $result
+        'Environment'
     ) | Out-Null
 }
 
