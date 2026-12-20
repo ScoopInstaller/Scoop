@@ -15,6 +15,64 @@ BeforeAll {
     . "$PSScriptRoot\..\lib\json.ps1" # 'ConvertToPrettyJson'
 }
 
+Describe 'Sync-Scoop' -Tag 'Scoop' {
+    BeforeEach {
+        $currentDir = Join-Path $TestDrive 'apps\scoop\current'
+        New-Item -Path "$currentDir\.git" -ItemType Directory -Force | Out-Null
+        $origin = 'https://github.com/ScoopInstaller/Scoop'
+        $repo = $origin
+        $global:LASTEXITCODE = 0
+
+        Mock Test-ScoopCoreOnHold { $false }
+        Mock Test-GitAvailable { $true }
+        Mock versiondir { $currentDir }
+        Mock get_config { $repo } -ParameterFilter { $name -eq 'SCOOP_REPO' }
+        Mock get_config { 'master' } -ParameterFilter { $name -eq 'SCOOP_BRANCH' }
+        Mock Invoke-Git {}
+        Mock Invoke-Git { '* master' } -ParameterFilter { "$ArgumentList" -eq 'branch' }
+        Mock Invoke-Git { $origin } -ParameterFilter { "$ArgumentList" -eq 'config remote.origin.url' }
+        Mock Get-ShimTemplate {}
+        Mock Get-ShimBodyHash { 'hash' }
+        Mock New-Shim {}
+        Mock Update-ShimInstance {}
+    }
+
+    It 'updates from a local Windows path that is already the origin' {
+        # Arrange
+        $origin = 'C:\Users\alice\scoop.git'
+        $repo = $origin
+
+        # Act
+        Sync-Scoop
+
+        # Assert
+        Should-Invoke Invoke-Git -Times 1 -Exactly -ParameterFilter { "$ArgumentList" -like 'pull *' }
+        Should-Invoke Invoke-Git -Times 0 -Exactly -ParameterFilter { "$ArgumentList" -like 'config remote.origin.url ?*' }
+    }
+
+    It 'changes the origin to a newly configured local Windows path' {
+        # Arrange
+        $repo = 'C:\Users\alice\scoop.git'
+
+        # Act
+        Sync-Scoop
+
+        # Assert
+        Should-Invoke Invoke-Git -Times 1 -Exactly -ParameterFilter { "$ArgumentList" -eq "config remote.origin.url $repo" }
+    }
+
+    It 'keeps an origin that differs from the configured repository only by the .git suffix' {
+        # Arrange
+        $origin = 'https://github.com/ScoopInstaller/Scoop.git'
+
+        # Act
+        Sync-Scoop
+
+        # Assert
+        Should-Invoke Invoke-Git -Times 0 -Exactly -ParameterFilter { "$ArgumentList" -like 'config remote.origin.url ?*' }
+    }
+}
+
 Describe 'appname_from_url' -Tag 'Scoop' {
     It 'should extract the correct name' {
         appname_from_url 'https://example.org/directory/foobar.json' | Should-Be 'foobar'

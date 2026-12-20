@@ -58,7 +58,8 @@ function Sync-Scoop {
         $currentRepo = Invoke-Git -Path $currentdir -ArgumentList @('config', 'remote.origin.url')
         $currentBranch = Invoke-Git -Path $currentdir -ArgumentList @('branch')
 
-        $isRepoChanged = !($currentRepo -match $configRepo)
+        # The repository can be a local Windows path, which is not a valid regular expression
+        $isRepoChanged = !($currentRepo -match [regex]::Escape($configRepo))
         $isBranchChanged = !($currentBranch -match "\*\s+$configBranch")
 
         # Stash uncommitted changes
