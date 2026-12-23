@@ -153,6 +153,73 @@ Describe 'url_remote_filename' -Tag 'Scoop' {
     }
 }
 
+Describe 'setup_proxy' -Tag 'Scoop' {
+    BeforeAll {
+        $isCore = $PSVersionTable.PSVersion.Major -ge 6
+        $savedWebProxy = [System.Net.WebRequest]::DefaultWebProxy
+        if ($isCore) { $savedHttpProxy = [System.Net.Http.HttpClient]::DefaultProxy }
+
+        # answers one request the way a proxy would, and returns the request line it got
+        function Invoke-ThroughProxy {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            try {
+                $address = "127.0.0.1:$($listener.LocalEndpoint.Port)"
+                $proxy = $address
+                Mock get_config { $proxy } -ParameterFilter { $name -eq 'PROXY' }
+                setup_proxy
+
+                $server = [PowerShell]::Create().AddScript({
+                        param($listener)
+                        $client = $listener.AcceptTcpClient()
+                        $stream = $client.GetStream()
+                        $reader = [System.IO.StreamReader]::new($stream)
+                        $requestLine = $reader.ReadLine()
+                        while ($reader.ReadLine()) { }
+                        $response = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 5`r`nConnection: close`r`n`r`nproxy")
+                        $stream.Write($response, 0, $response.Length)
+                        $client.Close()
+                        $requestLine
+                    }).AddArgument($listener)
+                $pending = $server.BeginInvoke()
+                $body = Invoke-RestMethod -Uri 'http://scoop.invalid/file' -TimeoutSec 10 -UseBasicParsing
+                @{ Body = $body; RequestLine = $server.EndInvoke($pending)[0] }
+            } finally {
+                $listener.Stop()
+                if ($server) { $server.Dispose() }
+            }
+        }
+    }
+
+    AfterEach {
+        [System.Net.WebRequest]::DefaultWebProxy = $savedWebProxy
+        if ($isCore) { [System.Net.Http.HttpClient]::DefaultProxy = $savedHttpProxy }
+    }
+
+    It 'sends the requests of web cmdlets through the configured proxy' {
+        $result = Invoke-ThroughProxy
+        $result.Body | Should-Be 'proxy'
+        $result.RequestLine | Should-Be 'GET http://scoop.invalid/file HTTP/1.1'
+    }
+
+    It 'keeps the proxy credentials for web cmdlets' -Skip:($PSVersionTable.PSVersion.Major -lt 6) {
+        Mock get_config { 'user:p\@ss@127.0.0.1:8080' } -ParameterFilter { $name -eq 'PROXY' }
+        setup_proxy
+        $credentials = [System.Net.Http.HttpClient]::DefaultProxy.Credentials
+        $credentials.UserName | Should-Be 'user'
+        $credentials.Password | Should-Be 'p@ss'
+    }
+
+    It 'connects directly when the proxy is none' -Skip:($PSVersionTable.PSVersion.Major -lt 6) {
+        [System.Net.Http.HttpClient]::DefaultProxy = New-Object System.Net.WebProxy 'http://127.0.0.1:8080'
+        Mock get_config { 'none' } -ParameterFilter { $name -eq 'PROXY' }
+        Mock warn { }
+        setup_proxy
+        [System.Net.Http.HttpClient]::DefaultProxy.IsBypassed('http://scoop.invalid/') | Should-BeTrue
+        Should-NotInvoke warn
+    }
+}
+
 Describe 'Get-GitHubToken' -Tag 'Scoop' {
     BeforeAll {
         # Mock needs a real command to replace; a 'function' statement would trip the linter.
