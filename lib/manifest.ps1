@@ -83,6 +83,10 @@ function Get-Manifest($app, $route = @()) {
                 $manifest, $bucket = Find-AppBucket $app
             }
 
+            # Windows finds the file in any casing; name the app as its manifest does
+            $path = if ($manifest) { manifest_path $app $bucket }
+            if ($path) { $app = appname_from_url $path }
+
             if (!$manifest -and !$bucket) {
                 if (Test-Path $app) {
                     $url = Convert-Path $app

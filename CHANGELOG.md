@@ -38,6 +38,7 @@
 - **install:** Prevent a stray `break`/`continue` from silently ending the command ([#6842](https://github.com/ScoopInstaller/Scoop/issues/6842))
 - **json:** Stop unescaping control characters ([#6860](https://github.com/ScoopInstaller/Scoop/issues/6860))
 - **manifest:** Match historical versions exactly ([#6831](https://github.com/ScoopInstaller/Scoop/pull/6831))
+- **manifest:** Name an app as its manifest file does, whatever casing was typed ([#6875](https://github.com/ScoopInstaller/Scoop/issues/6875))
 - **scoop:** Keep the formatted output of a command ([#6813](https://github.com/ScoopInstaller/Scoop/issues/6813))
 - **shim:** Handle names literally and stop the lookups from throwing ([#6788](https://github.com/ScoopInstaller/Scoop/issues/6788))
 - **static-analysis:** Build and compare paths with the platform separator ([#6850](https://github.com/ScoopInstaller/Scoop/issues/6850))

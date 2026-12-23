@@ -461,6 +461,18 @@ Describe 'manifest migrations' -Tag 'Scoop' {
         $names[0] | Should-Be 'new-name.json'
     }
 
+    It 'names the app as its manifest file does, whatever the casing of the request' -Tag 'Windows' {
+        Write-AppManifest 'main' 'show-my-software' '1.0.0'
+
+        foreach ($request in 'Show-My-Software', 'main/Show-My-Software', 'show-my-software') {
+            $app, $manifest, $bucket, $null = Get-Manifest $request
+
+            $app | Should-BeString 'show-my-software' -CaseSensitive -Because "the request was '$request'"
+            $bucket | Should-Be 'main'
+            $manifest.version | Should-Be '1.0.0'
+        }
+    }
+
     Context 'resolving one record' {
         It 'reads only the map of the given source bucket' {
             Write-AppManifest 'extras' 'new-name' '2.0.0'
