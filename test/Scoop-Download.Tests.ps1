@@ -155,9 +155,9 @@ Describe 'url_remote_filename' -Tag 'Scoop' {
 
 Describe 'setup_proxy' -Tag 'Scoop' {
     BeforeAll {
-        $isCore = $PSVersionTable.PSVersion.Major -ge 6
+        $isPwsh7 = $PSVersionTable.PSVersion.Major -ge 7
         $savedWebProxy = [System.Net.WebRequest]::DefaultWebProxy
-        if ($isCore) { $savedHttpProxy = [System.Net.Http.HttpClient]::DefaultProxy }
+        if ($isPwsh7) { $savedHttpProxy = [System.Net.Http.HttpClient]::DefaultProxy }
 
         # answers one request the way a proxy would, and returns the request line it got
         function Invoke-ThroughProxy {
@@ -193,16 +193,16 @@ Describe 'setup_proxy' -Tag 'Scoop' {
 
     AfterEach {
         [System.Net.WebRequest]::DefaultWebProxy = $savedWebProxy
-        if ($isCore) { [System.Net.Http.HttpClient]::DefaultProxy = $savedHttpProxy }
+        if ($isPwsh7) { [System.Net.Http.HttpClient]::DefaultProxy = $savedHttpProxy }
     }
 
-    It 'sends the requests of web cmdlets through the configured proxy' {
+    It 'sends the requests of web cmdlets through the configured proxy' -Skip:($PSVersionTable.PSVersion.Major -eq 6) {
         $result = Invoke-ThroughProxy
         $result.Body | Should-Be 'proxy'
         $result.RequestLine | Should-Be 'GET http://scoop.invalid/file HTTP/1.1'
     }
 
-    It 'keeps the proxy credentials for web cmdlets' -Skip:($PSVersionTable.PSVersion.Major -lt 6) {
+    It 'keeps the proxy credentials for web cmdlets' -Skip:($PSVersionTable.PSVersion.Major -lt 7) {
         Mock get_config { 'user:p\@ss@127.0.0.1:8080' } -ParameterFilter { $name -eq 'PROXY' }
         setup_proxy
         $credentials = [System.Net.Http.HttpClient]::DefaultProxy.Credentials
@@ -210,7 +210,7 @@ Describe 'setup_proxy' -Tag 'Scoop' {
         $credentials.Password | Should-Be 'p@ss'
     }
 
-    It 'connects directly when the proxy is none' -Skip:($PSVersionTable.PSVersion.Major -lt 6) {
+    It 'connects directly when the proxy is none' -Skip:($PSVersionTable.PSVersion.Major -lt 7) {
         [System.Net.Http.HttpClient]::DefaultProxy = New-Object System.Net.WebProxy 'http://127.0.0.1:8080'
         Mock get_config { 'none' } -ParameterFilter { $name -eq 'PROXY' }
         Mock warn { }

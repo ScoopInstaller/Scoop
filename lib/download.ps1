@@ -630,8 +630,8 @@ function setup_proxy() {
             [net.webrequest]::defaultwebproxy.credentials = New-Object net.networkcredential($username, $password)
         }
 
-        # In PowerShell 6+, 'Invoke-WebRequest' and 'Invoke-RestMethod' only read the proxy of HttpClient
-        if ($PSVersionTable.PSVersion.Major -ge 6) {
+        # In PowerShell 7+, 'Invoke-WebRequest' and 'Invoke-RestMethod' only read the proxy of HttpClient
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
             # HttpClient does not accept $null; a WebProxy without an address connects directly
             [System.Net.Http.HttpClient]::DefaultProxy = if ($address -eq 'none') {
                 New-Object net.webproxy
