@@ -26,6 +26,70 @@ Describe 'Test-Aria2Enabled' -Tag 'Scoop' {
     }
 }
 
+Describe 'Invoke-CachedAria2Download fallback' -Tag 'Scoop' {
+    BeforeAll {
+        Set-Item -Path function:script:url -Value { param($manifest, $architecture) $manifest.urls }
+    }
+
+    AfterAll {
+        Remove-Item -Path function:script:url -ErrorAction Ignore
+    }
+
+    BeforeEach {
+        $script:cachedir = Join-Path $TestDrive ("aria2-cache-" + [guid]::NewGuid().ToString('N'))
+        $script:aria2TargetDir = Join-Path $TestDrive ("aria2-target-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $script:cachedir, $script:aria2TargetDir -Force | Out-Null
+
+        Mock Get-UserAgent { 'Scoop-Test' }
+        Mock Get-HelperPath { 'aria2c' }
+        Mock get_config {
+            switch ($name) {
+                'PROXY' { 'none' }
+                'ARIA2-FALLBACK-ENABLED' { $true }
+                'aria2-options' { $null }
+                default { $default }
+            }
+        }
+        Mock get_filename_from_metalink { $null }
+        Mock warn { }
+        Mock Invoke-Command { $global:LASTEXITCODE = 1 }
+        Mock Start-Download { Set-Content -LiteralPath $to -Value 'payload' }
+    }
+
+    AfterEach {
+        Remove-Item -LiteralPath $script:cachedir, $script:aria2TargetDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'keeps only the cache file and no URL-named duplicate for cache dir with use_cache=<use_cache>' -TestCases @(
+        @{ use_cache = $true }
+        @{ use_cache = $false }
+    ) {
+        $manifest = @{ version = '1.0'; urls = @('https://example.com/file.zip') }
+
+        $result = Invoke-CachedAria2Download 'app' '1.0' $manifest '64bit' $script:cachedir $null $use_cache $false
+
+        $result | Should-BeTrue
+        Test-Path -LiteralPath (cache_path 'app' '1.0' $manifest.urls[0]) | Should-BeTrue
+        Test-Path -LiteralPath (Join-Path $script:cachedir 'file.zip') | Should-BeFalse
+    }
+
+    It 'writes the target file for a separate directory with use_cache=<use_cache>' -TestCases @(
+        @{ use_cache = $true; leaves_cache = $true }
+        @{ use_cache = $false; leaves_cache = $false }
+    ) {
+        $manifest = @{ version = '1.0'; urls = @('https://example.com/file.zip') }
+
+        $result = Invoke-CachedAria2Download 'app' '1.0' $manifest '64bit' $script:aria2TargetDir $null $use_cache $false
+
+        $result | Should-BeTrue
+        $target = Join-Path $script:aria2TargetDir 'file.zip'
+        Test-Path -LiteralPath $target | Should-BeTrue
+        Get-Content -LiteralPath $target | Should-Be 'payload'
+        Test-Path -LiteralPath (Join-Path $script:cachedir 'file.zip') | Should-BeFalse
+        Test-Path -LiteralPath (cache_path 'app' '1.0' $manifest.urls[0]) | Should-Be $leaves_cache
+    }
+}
+
 Describe 'New-DownloadRequest Accept header' -Tag 'Scoop' {
     BeforeAll {
         Mock Get-UserAgent { 'Scoop-Test' }

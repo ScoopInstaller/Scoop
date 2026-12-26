@@ -488,7 +488,9 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
 
             try {
                 foreach ($url in $urls) {
-                    Invoke-CachedDownload $app $version $url "$($data.$url.target)" $cookies $use_cache
+                    # On a forced download the cached file must stay for the final move to a separate directory.
+                    $fallbackTarget = if ($dir -eq $cachedir -or -not $use_cache) { $null } else { $data.$url.target }
+                    Invoke-CachedDownload $app $version $url $fallbackTarget $cookies $use_cache
                 }
             } catch {
                 Write-Host $_ -ForegroundColor DarkRed
