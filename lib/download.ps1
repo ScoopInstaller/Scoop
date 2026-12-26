@@ -74,8 +74,8 @@ function Invoke-CachedDownload ($app, $version, $url, $to, $cookies = $null, $us
 }
 
 function Test-DownloadAuthorization ($url) {
-    if ($url -match '^https://api\.github\.com/repos') {
-        return -not [string]::IsNullOrWhiteSpace((Get-GitHubToken))
+    if ($url -match '^https://api\.github\.com/repos' -and -not [string]::IsNullOrWhiteSpace((Get-GitHubToken))) {
+        return $true
     }
 
     foreach ($privateHost in @(get_config PRIVATE_HOSTS)) {
@@ -96,10 +96,12 @@ function Start-Download ($url, $to, $cookies) {
 
     try {
         $url = handle_special_urls $url
+        $requestUrl = $url
         Invoke-Download $url $to $cookies $progress
     } catch {
         $e = $_.exception
-        if ($e.Response.StatusCode -eq 'Unauthorized' -and (Test-DownloadAuthorization $requestUrl)) {
+        $failedUrl = if ($e.Response -and $e.Response.ResponseUri) { $e.Response.ResponseUri.AbsoluteUri } else { $requestUrl }
+        if ($e.Response.StatusCode -eq 'Unauthorized' -and (Test-DownloadAuthorization $failedUrl)) {
             warn 'Token might be misconfigured.'
         }
         if ($e.innerexception) { $e = $e.innerexception }
