@@ -961,7 +961,7 @@ function shim($path, $global, $name, $arg) {
     $relative_path = Resolve-Path -Relative $resolved_path
     Pop-Location
 
-    $is_pe = $path -match '\.(exe|com)$' -or ([string]::IsNullOrEmpty([System.IO.Path]::GetExtension($path)) -and (Get-PEMachine $path) -ne 0)
+    $is_pe = $resolved_path -match '\.(exe|com)$' -or ([string]::IsNullOrEmpty([System.IO.Path]::GetExtension($resolved_path)) -and (Get-PEMachine $resolved_path) -ne 0)
     if ($is_pe) {
         # for programs with no awareness of any shell
         warn_on_overwrite "$shim.shim" $path
