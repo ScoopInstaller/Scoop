@@ -951,6 +951,7 @@ function shim($path, $global, $name, $arg) {
     $abs_shimdir = ensure (shimdir $global)
     Add-Path -Path $abs_shimdir -Global:$global
     if (!$name) { $name = strip_ext (fname $path) }
+    $name = $name -replace '\.(exe|com)$', ''
 
     $shim = "$abs_shimdir\$($name.tolower())"
 
@@ -960,7 +961,8 @@ function shim($path, $global, $name, $arg) {
     $relative_path = Resolve-Path -Relative $resolved_path
     Pop-Location
 
-    if ($path -match '\.(exe|com)$') {
+    $is_pe = $resolved_path -match '\.(exe|com)$' -or ([string]::IsNullOrEmpty([System.IO.Path]::GetExtension($resolved_path)) -and (Get-PEMachine $resolved_path) -ne 0)
+    if ($is_pe) {
         # for programs with no awareness of any shell
         warn_on_overwrite "$shim.shim" $path
         Copy-Item (get_shim_path) "$shim.exe" -Force

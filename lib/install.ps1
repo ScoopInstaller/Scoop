@@ -177,8 +177,14 @@ function Invoke-HookScript {
 
 # get target, name, arguments for shim
 function shim_def($item) {
-    if ($item -is [array]) { return $item }
-    return $item, (strip_ext (fname $item)), $null
+    if ($item -is [array]) {
+        $normalized = @($item)
+        if ($normalized.Count -gt 1) {
+            $normalized[1] = $normalized[1] -replace '\.(exe|com)$', ''
+        }
+        return $normalized
+    }
+    return $item, ((strip_ext (fname $item)) -replace '\.(exe|com)$', ''), $null
 }
 
 function create_shims($manifest, $dir, $global, $arch) {
