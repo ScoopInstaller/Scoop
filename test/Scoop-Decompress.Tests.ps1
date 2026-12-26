@@ -261,3 +261,72 @@ Describe 'Decompression function' -Tag 'Scoop', 'Windows', 'Decompress' {
         }
     }
 }
+
+Describe 'Missing extraction helper' -Tag 'Scoop', 'Windows' {
+
+    BeforeAll {
+        $scoopdir = "$TestDrive\local"
+        $globaldir = "$TestDrive\global"
+        Mock get_config { $null }
+        Mock get_config { $true } -ParameterFilter { $name -eq 'USE_LESSMSI' }
+        Mock Invoke-ExternalCommand { $true }
+
+        # An installed app whose executable is gone
+        function add_app($app, $global) {
+            $dir = "$(appdir $app $global)\current"
+            New-Item $dir -ItemType Directory -Force | Out-Null
+            '{ "version": "1.0" }' | Out-File "$dir\scoop-manifest.json" -Encoding ascii
+        }
+    }
+
+    AfterEach {
+        Remove-Item $scoopdir, $globaldir -Recurse -Force -ErrorAction Ignore
+    }
+
+    It '<Function> names <App>, <Exe> and the command to reinstall it' -ForEach @(
+        @{ Function = 'Expand-7zipArchive'; App = '7zip'; Exe = '7z.exe' }
+        @{ Function = 'Expand-MsiArchive'; App = 'lessmsi'; Exe = 'lessmsi.exe' }
+        @{ Function = 'Expand-InnoArchive'; App = 'innounp'; Exe = 'innounp.exe' }
+        @{ Function = 'Expand-InnoArchive'; App = 'innounp-unicode'; Exe = 'innounp.exe' }
+        @{ Function = 'Expand-DarkArchive'; App = 'dark'; Exe = 'dark.exe' }
+        @{ Function = 'Expand-DarkArchive'; App = 'wixtoolset'; Exe = 'wix.exe' }
+    ) {
+        $message = "Extraction helper '$App' is installed but '$Exe' is missing.`nReinstall it with: scoop update -f $App"
+
+        add_app $App $true
+        $err = { & $Function "$TestDrive\app.bin" } | Should-Throw
+        $err.Exception.Message | Should-Be "$message --global"
+
+        # The local app is looked up first
+        add_app $App $false
+        $err = { & $Function "$TestDrive\app.bin" } | Should-Throw
+        $err.Exception.Message | Should-Be $message
+
+        Should-NotInvoke Invoke-ExternalCommand
+    }
+
+    It '<Function> tells to install <App> when it is not installed' -ForEach @(
+        @{ Function = 'Expand-7zipArchive'; App = '7zip' }
+        @{ Function = 'Expand-MsiArchive'; App = 'lessmsi' }
+        @{ Function = 'Expand-InnoArchive'; App = 'innounp' }
+        @{ Function = 'Expand-DarkArchive'; App = 'dark' }
+    ) {
+        $err = { & $Function "$TestDrive\app.bin" } | Should-Throw
+        $err.Exception.Message | Should-Be "Extraction helper '$App' is not installed.`nInstall it with: scoop install $App"
+    }
+
+    It 'uses another installed app that has the executable' {
+        add_app 'innounp-unicode' $false
+        add_app 'innounp' $true
+        $exe = "$(appdir 'innounp' $true)\current\innounp.exe"
+        New-Item $exe -ItemType File | Out-Null
+        Get-ExtractionHelperPath -Helper Innounp | Should-Be $exe
+    }
+
+    It 'keeps the error for a missing external 7-Zip' {
+        Mock get_config { $true } -ParameterFilter { $name -eq 'USE_EXTERNAL_7ZIP' }
+        Mock Get-Command { throw [System.Management.Automation.CommandNotFoundException]::new() } -ParameterFilter { $Name -eq '7z' }
+        $err = { Expand-7zipArchive "$TestDrive\app.7z" } | Should-Throw
+        $err.Exception.Message | Should-BeLikeString '*Cannot find external 7-Zip*'
+    }
+}

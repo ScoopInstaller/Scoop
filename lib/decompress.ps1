@@ -66,6 +66,39 @@ function Invoke-Extraction {
     }
 }
 
+function Get-ExtractionHelperPath {
+    [CmdletBinding()]
+    [OutputType([String])]
+    param (
+        [Parameter(Mandatory = $true, Position = 0)]
+        [ValidateSet('7zip', 'Lessmsi', 'Innounp', 'Dark')]
+        [String]
+        $Helper
+    )
+    $helperPath = Get-HelperPath -Helper $Helper
+    if ($helperPath) {
+        return $helperPath
+    }
+
+    # Same apps, in the same order, as in 'Get-HelperPath'
+    $executables = switch ($Helper) {
+        '7zip' { [ordered]@{ '7zip' = '7z.exe' } }
+        'Lessmsi' { [ordered]@{ 'lessmsi' = 'lessmsi.exe' } }
+        'Innounp' { [ordered]@{ 'innounp-unicode' = 'innounp.exe'; 'innounp' = 'innounp.exe' } }
+        'Dark' { [ordered]@{ 'dark' = 'dark.exe'; 'wixtoolset' = 'wix.exe' } }
+    }
+    foreach ($name in $executables.Keys) {
+        foreach ($isGlobal in $false, $true) {
+            if (installed $name $isGlobal) {
+                $command = "scoop update -f $name$(if ($isGlobal) { ' --global' })"
+                throw "Extraction helper '$name' is installed but '$($executables[$name])' is missing.`nReinstall it with: $command"
+            }
+        }
+    }
+    $name = $Helper.ToLower()
+    throw "Extraction helper '$name' is not installed.`nInstall it with: scoop install $name"
+}
+
 function Expand-7zipArchive {
     [CmdletBinding()]
     param (
@@ -93,7 +126,7 @@ function Expand-7zipArchive {
             throw "`nCannot find external 7-Zip (7z.exe) while 'use_external_7zip' is 'true'!`nRun 'scoop config use_external_7zip false' or install 7-Zip manually and try again."
         }
     } else {
-        $7zPath = Get-HelperPath -Helper 7zip
+        $7zPath = Get-ExtractionHelperPath -Helper 7zip
     }
     $LogPath = "$(Split-Path $Path)\7zip.log"
     $DestinationPath = $DestinationPath.TrimEnd('\')
@@ -195,7 +228,7 @@ function Expand-MsiArchive {
         $DestinationPath = "$DestinationPath\_tmp"
     }
     if ((get_config USE_LESSMSI)) {
-        $MsiPath = Get-HelperPath -Helper Lessmsi
+        $MsiPath = Get-ExtractionHelperPath -Helper Lessmsi
         $ArgList = @('x', $Path, "$DestinationPath\")
     } else {
         $MsiPath = 'msiexec.exe'
@@ -257,7 +290,7 @@ function Expand-InnoArchive {
     if ($Switches) {
         $ArgList += (-split $Switches)
     }
-    $Status = Invoke-ExternalCommand (Get-HelperPath -Helper Innounp) $ArgList -LogPath $LogPath
+    $Status = Invoke-ExternalCommand (Get-ExtractionHelperPath -Helper Innounp) $ArgList -LogPath $LogPath
     if (!$Status) {
         throw "Failed to extract files from $Path.`nLog file:`n  $(friendly_path $LogPath)`n$(new_issue_msg $app $bucket 'decompress error')"
     }
@@ -322,7 +355,7 @@ function Expand-DarkArchive {
         $Removal
     )
     $LogPath = "$(Split-Path $Path)\dark.log"
-    $DarkPath = Get-HelperPath -Helper Dark
+    $DarkPath = Get-ExtractionHelperPath -Helper Dark
     if ((Split-Path $DarkPath -Leaf) -eq 'wix.exe') {
         $ArgList = @('burn', 'extract', $Path, '-out', $DestinationPath, '-outba', "$DestinationPath\UX")
     } else {
