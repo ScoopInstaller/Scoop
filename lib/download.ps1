@@ -488,7 +488,8 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
 
             try {
                 foreach ($url in $urls) {
-                    Invoke-CachedDownload $app $version $url "$($data.$url.target)" $cookies $use_cache
+                    $fallbackTarget = if ($dir -eq $cachedir) { $null } else { $data.$url.target }
+                    Invoke-CachedDownload $app $version $url $fallbackTarget $cookies $use_cache
                 }
             } catch {
                 Write-Host $_ -ForegroundColor DarkRed
