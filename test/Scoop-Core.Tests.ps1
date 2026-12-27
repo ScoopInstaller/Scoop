@@ -121,6 +121,15 @@ Describe 'Confirm-InstallationStatus' -Tag 'Scoop' {
         $status.installed | Should-BeCollection -Count 0
         $status.failed['not_installed_app_xyz'] | Should-Be 'not installed'
     }
+
+    It 'should name an app once when it is given with and without its bucket' {
+        Mock error {}
+
+        $status = Confirm-InstallationStatus 'not_installed_app_xyz', 'main/not_installed_app_xyz'
+
+        Should-Invoke -CommandName error -Times 1 -Exactly
+        $status.failed.Keys | Should-BeCollection -Count 1
+    }
 }
 
 
@@ -532,5 +541,237 @@ Describe 'Show-DeprecatedWarning' -Tag 'Scoop' {
 
         Should-Invoke warn -Times 2 -Exactly -ParameterFilter { $msg -like '"rm_shim"*' }
         Should-Invoke warn -Times 2 -Exactly -ParameterFilter { $msg -like '"shim"*' }
+    }
+}
+
+Describe 'app_status' -Tag 'Scoop' {
+    BeforeAll {
+        . "$PSScriptRoot\..\lib\manifest.ps1" # 'install_info' 'Find-AppBucket'
+        . "$PSScriptRoot\..\lib\buckets.ps1" # 'Find-BucketDirectory'
+        . "$PSScriptRoot\..\lib\versions.ps1" # 'Select-CurrentVersion'
+    }
+    BeforeEach {
+        Mock Test-Path { $false }
+        Mock get_config { $false }
+    }
+
+    It 'reports the bucket version of an app installed from an auto-generated manifest' {
+        Mock Select-CurrentVersion { '3.24.0' }
+        Mock install_info { [PSCustomObject]@{ url = (usermanifest 'foo') } }
+        Mock manifest { [pscustomobject]@{ version = '3.24.0'; depends = @('dep') } }
+        Mock Find-AppBucket { [PSCustomObject]@{ version = '3.24.1'; depends = @('newdep') }, 'extras' }
+        Mock installed { $app -ne 'dep' }
+        Mock Get-Manifest { 'dep', $null, 'main', $null }
+
+        $status = app_status 'foo' $false
+
+        $status.latest_version | Should-Be '3.24.1'
+        $status.outdated | Should-BeTrue
+        $status.pinned | Should-BeTrue
+        # the dependencies of the installed version, not of the newer one
+        $status.missing_deps | Should-BeCollection -Count 1
+        $status.missing_deps[0] | Should-Be 'dep'
+    }
+
+    It 'accepts the installed name of a dependency that has been renamed' {
+        Mock Select-CurrentVersion { '1.0.0' }
+        Mock install_info { [PSCustomObject]@{ bucket = 'main' } }
+        Mock Get-Manifest {
+            if ($app -eq 'main/foo') { 'foo', [PSCustomObject]@{ version = '1.0.0'; depends = @('old-dep') }, 'main', $null }
+            else { 'new-dep', [PSCustomObject]@{ version = '2.0.0' }, 'main', $null }
+        }
+        Mock installed { $app -eq 'old-dep' }
+
+        $status = app_status 'foo' $false
+
+        $status.removed | Should-BeFalse
+        $status.missing_deps | Should-BeCollection -Count 0
+
+        Mock installed { $app -eq 'new-dep' }
+        $status = app_status 'foo' $false
+
+        $status.missing_deps | Should-BeCollection -Count 0
+
+        Mock installed { $false }
+        $status = app_status 'foo' $false
+
+        $status.missing_deps | Should-BeCollection -Count 1
+    }
+
+    It 'keeps the manifest of an app installed from a bucket' {
+        Mock Select-CurrentVersion { '3.24.1' }
+        Mock install_info { [PSCustomObject]@{ bucket = 'extras' } }
+        Mock manifest { [PSCustomObject]@{ version = '3.24.1' } }
+        Mock Find-AppBucket { [PSCustomObject]@{ version = '3.24.1' }, 'extras' }
+
+        $status = app_status 'foo' $false
+
+        $status.latest_version | Should-Be '3.24.1'
+        $status.outdated | Should-BeFalse
+        $status.pinned | Should-BeFalse
+        Should-Invoke -CommandName Find-AppBucket -Times 0
+    }
+}
+Describe 'abort' -Tag 'Scoop' {
+    It 'should throw instead of ending the process' {
+        { abort 'boom' } | Should-Throw '*boom*'
+    }
+
+    It 'should carry the exit code' {
+        $code = $null
+        try { abort 'boom' 7 } catch { $code = $_.Exception.Data['ExitCode'] }
+        $code | Should-Be 7
+    }
+}
+
+Describe 'app_status of a renamed app' -Tag 'Scoop' {
+    BeforeAll {
+        . "$PSScriptRoot\..\lib\versions.ps1"
+        . "$PSScriptRoot\..\lib\manifest.ps1"
+        . "$PSScriptRoot\..\lib\buckets.ps1"
+    }
+
+    BeforeEach {
+        Mock installed { $true }
+        Mock failed { $false }
+        Mock Select-CurrentVersion { '1.0.0' }
+        Mock install_info { [pscustomobject]@{ bucket = 'main'; url = $null; hold = $false } }
+        Mock get_config { $null }
+        Mock Find-BucketDirectory { Join-Path $TestDrive 'no-such-bucket' }
+        Mock manifest { $null }
+    }
+
+    It 'reports where the app moved to' {
+        @(
+            @{ Bucket = 'main'; Manifest = [pscustomobject]@{ version = '2.0.0' }; Renamed = 'new-name'; Latest = '2.0.0'; Outdated = $true }
+            @{ Bucket = 'extras'; Manifest = [pscustomobject]@{ version = '2.0.0' }; Renamed = 'extras/new-name'; Latest = '2.0.0'; Outdated = $true }
+            @{ Bucket = 'versions'; Manifest = $null; Renamed = 'versions/new-name'; Latest = $null; Outdated = $false }
+        ) | ForEach-Object {
+            $case = $_
+            Mock Get-Manifest { 'new-name', $case.Manifest, $case.Bucket, $null }
+
+            $status = app_status 'old-name' $false
+
+            $status.removed | Should-BeFalse
+            $status.renamed | Should-Be $case.Renamed
+            if ($case.Latest) { $status.latest_version | Should-Be $case.Latest }
+            $status.outdated | Should-Be $case.Outdated
+        }
+    }
+
+    It 'reports the app as removed when nothing resolves the name' {
+        Mock Get-Manifest { 'old-name', $null, 'main', $null }
+
+        $status = app_status 'old-name' $false
+
+        $status.removed | Should-BeTrue
+        $status.renamed | Should-BeNull
+    }
+}
+
+Describe 'lastupdate' -Tag 'Scoop', 'Windows' {
+    BeforeAll {
+        $origTmp = $env:TMP
+        $origTemp = $env:TEMP
+        $origScoopdir = $scoopdir
+        $origConfigFile = $configFile
+        $origScoopConfig = $scoopConfig
+
+        $lastupdateScratch = Join-Path ([IO.Path]::GetTempPath()) 'ScoopLastUpdateTest'
+        $scoopdir = Join-Path $lastupdateScratch 'root'
+        $tempMarkerDir = Join-Path $lastupdateScratch 'temp'
+        $configFile = Join-Path $lastupdateScratch 'config.json'
+        New-Item -ItemType Directory -Force -Path $scoopdir, $tempMarkerDir | Out-Null
+        # [System.IO.Path]::GetTempPath() reads TMP/TEMP at call time, TMP wins on Windows
+        $env:TMP = $tempMarkerDir
+        $env:TEMP = $tempMarkerDir
+    }
+
+    AfterAll {
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $lastupdateScratch
+        $env:TMP = $origTmp
+        $env:TEMP = $origTemp
+        $scoopdir = $origScoopdir
+        $configFile = $origConfigFile
+        $scoopConfig = $origScoopConfig
+    }
+
+    BeforeEach {
+        # start in marker mode: no legacy config key, no markers, no config file
+        $scoopConfig = New-Object -TypeName PSObject
+        Remove-Item -Force -ErrorAction SilentlyContinue $configFile, "$scoopdir\lastupdate", "$tempMarkerDir\scoop_lastupdate"
+    }
+
+    It 'defaults the marker file to the TEMP directory' {
+        get_lastupdate_file | Should-Be "$tempMarkerDir\scoop_lastupdate"
+    }
+
+    It 'prefers the root marker when it exists' {
+        New-Item -ItemType File -Force -Path "$scoopdir\lastupdate" | Out-Null
+
+        get_lastupdate_file | Should-Be "$scoopdir\lastupdate"
+    }
+
+    It 'round-trips the timestamp through the TEMP marker' {
+        set_lastupdate '2026-01-16T12:34:56.7890000+08:00'
+
+        get_lastupdate | Should-Be '2026-01-16T12:34:56.7890000+08:00'
+        [IO.File]::ReadAllText("$tempMarkerDir\scoop_lastupdate").Trim() | Should-Be '2026-01-16T12:34:56.7890000+08:00'
+        Test-Path $configFile | Should-BeFalse
+    }
+
+    It 'writes the root marker when it exists' {
+        New-Item -ItemType File -Force -Path "$scoopdir\lastupdate" | Out-Null
+
+        set_lastupdate '2026-01-16T12:34:56.7890000+08:00'
+
+        [IO.File]::ReadAllText("$scoopdir\lastupdate").Trim() | Should-Be '2026-01-16T12:34:56.7890000+08:00'
+        Test-Path "$tempMarkerDir\scoop_lastupdate" | Should-BeFalse
+    }
+
+    It 'keeps using the config in legacy mode' {
+        $scoopConfig | Add-Member -MemberType NoteProperty -Name 'last_update' -Value '2020-01-01T00:00:00.0000000+00:00'
+
+        get_lastupdate | Should-Be '2020-01-01T00:00:00.0000000+00:00'
+
+        set_lastupdate '2026-01-16T12:34:56.7890000+08:00'
+
+        $scoopConfig.'last_update' | Should-Be '2026-01-16T12:34:56.7890000+08:00'
+        Test-Path "$tempMarkerDir\scoop_lastupdate" | Should-BeFalse
+        Test-Path "$scoopdir\lastupdate" | Should-BeFalse
+    }
+
+    It 'reports outdated and stamps the TEMP marker when nothing is stored' {
+        is_scoop_outdated | Should-BeTrue
+        Test-Path "$tempMarkerDir\scoop_lastupdate" | Should-BeTrue
+
+        # the fresh stamp makes the next check pass
+        is_scoop_outdated | Should-BeFalse
+    }
+
+    It 'reports outdated for a stale marker' {
+        set_lastupdate ([System.DateTime]::Now.AddHours(-4).ToString('o'))
+
+        is_scoop_outdated | Should-BeTrue
+    }
+
+    It 'stamps an empty root marker in place' {
+        New-Item -ItemType File -Force -Path "$scoopdir\lastupdate" | Out-Null
+
+        is_scoop_outdated | Should-BeTrue
+        is_scoop_outdated | Should-BeFalse
+
+        ([IO.File]::ReadAllText("$scoopdir\lastupdate").Length -gt 0) | Should-BeTrue
+        Test-Path "$tempMarkerDir\scoop_lastupdate" | Should-BeFalse
+    }
+
+    It 'restamps the config in legacy mode on garbage' {
+        $scoopConfig | Add-Member -MemberType NoteProperty -Name 'last_update' -Value 'garbage'
+
+        is_scoop_outdated | Should-BeTrue
+        is_scoop_outdated | Should-BeFalse
+
+        ($scoopConfig.'last_update' -ne 'garbage') | Should-BeTrue
+        Test-Path "$tempMarkerDir\scoop_lastupdate" | Should-BeFalse
     }
 }

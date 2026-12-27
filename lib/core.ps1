@@ -265,7 +265,11 @@ function is_admin {
 }
 
 # messages
-function abort($msg, [int] $exit_code = 1) { Write-Host $msg -f red; exit $exit_code }
+function abort($msg, [int] $exit_code = 1) {
+    $e = [System.Exception]::new($msg)
+    $e.Data['ExitCode'] = $exit_code
+    throw $e
+}
 function error($msg) { Write-Host "ERROR $msg" -f darkred }
 function warn($msg) { Write-Host "WARN  $msg" -f darkyellow }
 function info($msg) { Write-Host "INFO  $msg" -f darkgray }
@@ -325,6 +329,7 @@ function appsdir($global) { "$(basedir $global)\apps" }
 function shimdir($global) { "$(basedir $global)\shims" }
 function modulesdir($global) { "$(basedir $global)\modules" }
 function appdir($app, $global) { "$(appsdir $global)\$app" }
+function app_key($app, $global) { if ($global) { "$app (global)" } else { $app } }
 function versiondir($app, $version, $global) { "$(appdir $app $global)\$version" }
 
 function currentdir($app, $global) {
@@ -560,10 +565,25 @@ function app_status($app, $global) {
         $status.deprecated = (Get-ChildItem $deprecated_dir -Filter "$(sanitary_path $app).json" -Recurse).FullName
     }
 
-    $manifest = manifest $app $install_info.bucket $install_info.url
-    $status.removed = (!$manifest)
-    if ($manifest.version) {
-        $status.latest_version = $manifest.version
+    if ($install_info.bucket) {
+        $resolved, $manifest, $resolved_bucket, $url = Get-Manifest "$($install_info.bucket)/$app"
+    } else {
+        $resolved, $resolved_bucket, $url = $app, $null, $install_info.url
+        $manifest = manifest $app $null $install_info.url
+    }
+    $status.pinned = (!$install_info.bucket -and $install_info.url -eq (usermanifest $app))
+    $latest_manifest = $manifest
+    if ($status.pinned) {
+        $scanned, $null = Find-AppBucket $app
+        if ($scanned) { $latest_manifest = $scanned }
+    }
+    $bucket_moved = $install_info.bucket -and $resolved_bucket -and $resolved_bucket -ine $install_info.bucket
+    if ($resolved -ne $app -or $bucket_moved) {
+        $status.renamed = if ($bucket_moved) { "$resolved_bucket/$resolved" } else { $resolved }
+    }
+    $status.removed = (!$manifest -and !$status.renamed)
+    if ($latest_manifest.version) {
+        $status.latest_version = $latest_manifest.version
     }
 
     $status.outdated = $false
@@ -581,7 +601,8 @@ function app_status($app, $global) {
             return $null
         } else {
             $app, $bucket, $null = parse_app $_
-            return !(installed $app)
+            $lookup = if ($bucket) { "$bucket/$app" } else { $app }
+            !(installed $app) -and !(installed (Get-Manifest $lookup)[0])
         }
     }
     if ($deps) {
@@ -971,8 +992,9 @@ function Confirm-InstallationStatus {
     )
     $Installed = @()
     $Failed = @{}
-    $Apps | Select-Object -Unique | Where-Object { $_ -ne 'scoop' } | ForEach-Object {
-        $App, $null, $null = parse_app $_
+    # the same app may be named with and without its bucket
+    $Apps | ForEach-Object { (parse_app $_)[0] } | Select-Object -Unique | Where-Object { $_ -ne 'scoop' } | ForEach-Object {
+        $App = $_
         if ($Global) {
             if (Test-Path (appdir $App $true)) {
                 $Installed += , @($App, $true)
@@ -1049,14 +1071,46 @@ function show_app($app, $bucket, $version) {
     return $app
 }
 
+function get_lastupdate_file() {
+    # The root marker wins if it exists (opt-in, for portable mode),
+    # the TEMP marker is the default
+    $rootMarker = "$scoopdir\lastupdate"
+    if (Test-Path $rootMarker) { return $rootMarker }
+    return [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "scoop_lastupdate")
+}
+
+function get_lastupdate() {
+    # Legacy mode: the config key, if present, always wins
+    $legacy = get_config LAST_UPDATE
+    if ($null -ne $legacy) { return $legacy }
+    $file = get_lastupdate_file
+    if (Test-Path $file) {
+        return [System.IO.File]::ReadAllText($file).Trim()
+    }
+    return $null
+}
+
+function set_lastupdate($time) {
+    if ($null -ne (get_config LAST_UPDATE)) {
+        set_config LAST_UPDATE $time | Out-Null
+        return
+    }
+    try {
+        Out-UTF8File -FilePath (get_lastupdate_file) -InputObject $time -NoNewLine
+    } catch {
+        # Skip persisting on failure (e.g. no write access to the root marker)
+        return
+    }
+}
+
 function is_scoop_outdated() {
     $now = [System.DateTime]::Now
     try {
-        $expireHour = (New-TimeSpan (get_config LAST_UPDATE) $now).TotalHours
+        $expireHour = (New-TimeSpan (get_lastupdate) $now).TotalHours
         return ($expireHour -ge 3)
     } catch {
-        # If not System.DateTime
-        set_config LAST_UPDATE ($now.ToString('o')) | Out-Null
+        # missing or unparseable timestamp
+        set_lastupdate ($now.ToString('o'))
         return $true
     }
 }

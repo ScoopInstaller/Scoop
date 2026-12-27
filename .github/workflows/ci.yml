@@ -22,7 +22,7 @@ jobs:
           # Need at least 2 commits to properly gather changed files for linting
           fetch-depth: 2
       - name: Install and cache test dependencies
-        uses: potatoqualitee/psmodulecache@9e4b63833c22c1768d648e115a9c849afdda22a5 # v6.3
+        uses: potatoqualitee/psmodulecache@6ddbb51013cf9f558d8c6346aba1b82e4fd1d969 # v6.4
         with:
           modules-to-cache: PSScriptAnalyzer, BuildHelpers, Pester
           shell: ${{ matrix.shell }}

@@ -49,7 +49,12 @@ function cleanup($app, $global, $verbose, $cache) {
             $dir = versiondir $app $version $global
             # unlink all potential old link before doing recursive Remove-Item
             unlink_persist_data (installed_manifest $app $version $global) $dir
-            Remove-Item $dir -ErrorAction Stop -Recurse -Force
+            try {
+                Remove-Item $dir -ErrorAction Stop -Recurse -Force
+            } catch {
+                Write-Host 'Error.' -ForegroundColor DarkRed
+                $failed[$app] = 'blocked: could not remove an old version (in use)'
+            }
         }
         $leftVersions = Get-ChildItem $appDir
         if ($leftVersions.Length -eq 1 -and $leftVersions.Name -eq 'current' -and $leftVersions.LinkType) {
@@ -62,11 +67,10 @@ function cleanup($app, $global, $verbose, $cache) {
         }
     } catch {
         Write-Host 'Error.' -ForegroundColor DarkRed
-        error "Couldn't remove an old version of '$app'; it may be in use."
-        $failed[$app] = 'could not remove an old version'
+        $failed[$app] = 'blocked: could not remove an old version (in use)'
         return
     }
-    Write-Host 'Done.' -ForegroundColor Green
+    if (!$failed.ContainsKey($app)) { Write-Host 'Done.' -ForegroundColor Green }
 }
 
 if ($apps -or $all) {
@@ -90,7 +94,7 @@ if ($apps -or $all) {
         Remove-Item "$cachedir\*.download" -ErrorAction Ignore
     }
 
-    if (!$verbose) {
+    if (!$verbose -and $failed.Count -eq 0) {
         success 'Everything is shiny now!'
     }
 }
