@@ -105,7 +105,10 @@ function New-DownloadRequest ($url, $cookies) {
             if ($reqUrl -notmatch '/actions/artifacts/\d+/zip$') {
                 $wreq.Accept = 'application/octet-stream'
             }
-            $wreq.Headers['Authorization'] = "Bearer $(Get-GitHubToken)"
+            $token = Get-GitHubToken
+            if ($token) {
+                $wreq.Headers['Authorization'] = "Bearer $token"
+            }
             $wreq.Headers['X-GitHub-Api-Version'] = '2022-11-28'
         }
         if ($cookies) {
@@ -413,9 +416,8 @@ function Invoke-CachedAria2Download ($app, $version, $manifest, $architecture, $
             try {
                 $try_url = handle_special_urls $url
             } catch {
-                if ($_.Exception.Response.StatusCode -eq 'Unauthorized') {
-                    warn 'Token might be misconfigured.'
-                }
+                warn "Failed to prepare the download url: $($_.Exception.Message)"
+                $try_url = $url
             }
             $urlstxt_content += "$try_url`n"
             if (!$url.Contains('sourceforge.net')) {
@@ -566,11 +568,33 @@ function cookie_header($cookies) {
 }
 
 function Get-Encoding($wc) {
-    if ($null -ne $wc.ResponseHeaders -and $wc.ResponseHeaders['Content-Type'] -match 'charset=([^;]*)') {
+    if ($null -ne $wc.PSObject.Properties['ResponseHeaders']) {
+        $headers = $wc.ResponseHeaders
+    } else {
+        $headers = $wc.Headers
+    }
+    if ($null -ne $headers -and $headers['Content-Type'] -match 'charset=([^;]*)') {
         return [System.Text.Encoding]::GetEncoding($Matches[1])
     } else {
         return [System.Text.Encoding]::GetEncoding('utf-8')
     }
+}
+
+function Get-TextFromBytes($data, $response) {
+    $ms = New-Object System.IO.MemoryStream
+    $ms.Write($data, 0, $data.Length)
+    $ms.Seek(0, 0) | Out-Null
+    if ($data.Length -gt 1 -and $data[0] -eq 0x1F -and $data[1] -eq 0x8B) {
+        $ms = New-Object System.IO.Compression.GZipStream($ms, [System.IO.Compression.CompressionMode]::Decompress)
+    }
+    (New-Object System.IO.StreamReader($ms, (Get-Encoding $response))).ReadToEnd()
+}
+
+function Get-RemoteText($url) {
+    $wc = New-Object Net.Webclient
+    $wc.Headers.Add('Referer', (strip_filename $url))
+    $wc.Headers.Add('User-Agent', (Get-UserAgent))
+    Get-TextFromBytes $wc.DownloadData($url) $wc
 }
 
 function Get-UserAgent() {
@@ -612,7 +636,21 @@ function setup_proxy() {
 }
 
 function Get-GitHubToken {
-    return $env:SCOOP_GH_TOKEN, (get_config GH_TOKEN), $env:GH_TOKEN, $env:GITHUB_TOKEN | Where-Object -Property Length -Value 0 -GT | Select-Object -First 1
+    if ($env:SCOOP_GH_TOKEN) { return $env:SCOOP_GH_TOKEN }
+    $conf_tok = get_config GH_TOKEN
+    if ($conf_tok) { return $conf_tok }
+    if ($env:GH_TOKEN) { return $env:GH_TOKEN }
+    if ($env:GITHUB_TOKEN) { return $env:GITHUB_TOKEN }
+
+    if (-not (Get-Variable -Name ghCliToken -Scope Script -ErrorAction Ignore)) {
+        $script:ghCliToken = try {
+            & gh auth token --hostname 'github.com' 2>$null | Select-Object -First 1
+        } catch {
+            debug "'gh auth token' failed: $($_.Exception.Message)"
+        }
+    }
+
+    $script:ghCliToken
 }
 
 function github_ratelimit_reached {
@@ -652,13 +690,21 @@ function handle_special_urls($url) {
     }
 
     # Github.com
-    if ($url -match 'github.com/(?<owner>[^/]+)/(?<repo>[^/]+)/releases/download/(?<tag>[^/]+)/(?<file>[^/#]+)(?<filename>.*)' -and ($token = Get-GitHubToken)) {
-        $headers = @{ 'Authorization' = "token $token" }
-        $privateUrl = "https://api.github.com/repos/$($Matches.owner)/$($Matches.repo)"
-        $assetUrl = "https://api.github.com/repos/$($Matches.owner)/$($Matches.repo)/releases/tags/$($Matches.tag)"
+    if ($url -match 'github.com/(?<owner>[^/]+)/(?<repo>[^/]+)/releases/download/(?<tag>[^/]+)/(?<file>[^/#]+)(?<filename>.*)' -and (Get-GitHubToken)) {
+        $repoUrl = "https://api.github.com/repos/$($Matches.owner)/$($Matches.repo)"
 
-        if ((Invoke-RestMethod -Uri $privateUrl -Headers $headers).Private) {
-            $url = ((Invoke-RestMethod -Uri $assetUrl -Headers $headers).Assets | Where-Object -Property Name -EQ -Value $Matches.file).Url, $Matches.filename -join ''
+        try {
+            $isPrivate = (download_json $repoUrl).Private
+        } catch {
+            $e = $_.Exception
+            if ($e.InnerException) { $e = $e.InnerException }
+            warn "Could not use the GitHub token ($($e.Message)). Continuing without it."
+            $isPrivate = $false
+        }
+
+        if ($isPrivate) {
+            $assetUrl = "$repoUrl/releases/tags/$($Matches.tag)"
+            $url = ((download_json $assetUrl).Assets | Where-Object -Property Name -EQ -Value $Matches.file).Url, $Matches.filename -join ''
         }
     }
 
@@ -667,16 +713,48 @@ function handle_special_urls($url) {
 
 ### Remote file information
 
-function download_json($url) {
-    $githubtoken = Get-GitHubToken
-    $authheader = @{}
-    if ($githubtoken) {
-        $authheader = @{'Authorization' = "token $githubtoken" }
+function Get-GitHubApiResponse($uri, $token) {
+    $request = [Net.HttpWebRequest]::Create($uri)
+    $request.UserAgent = Get-UserAgent
+    $request.AllowAutoRedirect = $false
+    if ($token -and $uri -match '^https://api\.github\.com/') {
+        $request.Headers['Authorization'] = "token $token"
     }
-    $ProgressPreference = 'SilentlyContinue'
-    $result = Invoke-WebRequest $url -UseBasicParsing -Headers $authheader | Select-Object -ExpandProperty content | ConvertFrom-Json
-    $ProgressPreference = 'Continue'
-    $result
+    try {
+        $response = $request.GetResponse()
+    } catch {
+        $e = $_.Exception
+        if ($e.InnerException) { $e = $e.InnerException }
+        throw $e
+    }
+    $ms = New-Object IO.MemoryStream
+    $response.GetResponseStream().CopyTo($ms)
+    $content = Get-TextFromBytes $ms.ToArray() $response
+    $status = [int]$response.StatusCode
+    $location = $response.Headers['Location']
+    $response.Close()
+    [PSCustomObject]@{ StatusCode = $status; Location = $location; Content = $content }
+}
+
+function Get-GitHubApiContent($url) {
+    $token = Get-GitHubToken
+    for ($i = 0; $i -lt 5; $i++) {
+        $response = Get-GitHubApiResponse $url $token
+        if ($response.StatusCode -in 301, 302, 303, 307, 308) {
+            $target = [Uri]::new([Uri]$url, [String]$response.Location)
+            if ($url -match '^https://api\.github\.com/' -and ($target.Scheme -ne 'https' -or $target.Authority -ne 'api.github.com')) {
+                throw "Refusing to redirect to '$target'"
+            }
+            $url = $target.AbsoluteUri
+            continue
+        }
+        return $response.Content
+    }
+    throw "Too many redirects while requesting '$url'"
+}
+
+function download_json($url) {
+    Get-GitHubApiContent $url | ConvertFrom-Json
 }
 
 function get_magic_bytes($file) {

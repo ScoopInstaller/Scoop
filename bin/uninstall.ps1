@@ -44,18 +44,22 @@ function do_uninstall($app, $global) {
     $persist_dir = persistdir $app $global
 
     Write-Output "Uninstalling '$app'"
-    if (!(Invoke-Installer -Path $dir -Manifest $manifest -ProcessorArchitecture $architecture -Global:$global -Uninstall)) {
-        abort "Couldn't uninstall '$app'."
+    try {
+        if (!(Invoke-Installer -Path $dir -Manifest $manifest -ProcessorArchitecture $architecture -Global:$global -Uninstall)) {
+            error "Couldn't uninstall '$app'."; exit 1
+        }
+    } catch {
+        error "Couldn't uninstall '$app': $($_.Exception.Message)"; exit 1
     }
     Remove-ShimFromManifest $app $manifest $global $architecture
 
     # If a junction was used during install, that will have been used
     # as the reference directory. Otherwise it will just be the version
     # directory.
-    $refdir = unlink_current (appdir $app $global)
+    $refdir = unlink_current $dir
 
-    env_rm_path $manifest $refdir $persist_dir $global $architecture
-    env_rm $manifest $global $architecture
+    env_rm_path $manifest $refdir $persist_dir $global $architecture $version
+    env_rm $manifest $refdir $persist_dir $global $architecture $version
 
     $appdir = appdir $app $global
     try {
@@ -70,7 +74,7 @@ function rm_dir($dir) {
     try {
         Remove-Item $dir -Recurse -Force -ErrorAction Stop
     } catch {
-        abort "Couldn't remove $(friendly_path $dir): $_"
+        error "Couldn't remove $(friendly_path $dir): $_"; exit 1
     }
 }
 
@@ -92,7 +96,7 @@ installed_apps $false | ForEach-Object { # local apps
 }
 
 if ($errors) {
-    abort 'Not all apps could be deleted. Try again or restart.'
+    error 'Not all apps could be deleted. Try again or restart.'; exit 1
 }
 
 if ($purge) {

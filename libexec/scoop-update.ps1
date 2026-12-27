@@ -61,7 +61,7 @@ if (-not ($apps -or $all)) {
     }
     Sync-Scoop -Log:$show_update_log
     Sync-Bucket -Log:$show_update_log
-    set_config LAST_UPDATE ([System.DateTime]::Now.ToString('o')) | Out-Null
+    set_lastupdate ([System.DateTime]::Now.ToString('o'))
     success 'Scoop was updated successfully!'
 } else {
     if ($global -and !(is_admin)) {
@@ -76,7 +76,7 @@ if (-not ($apps -or $all)) {
     if ($updateScoop) {
         Sync-Scoop -Log:$show_update_log
         Sync-Bucket -Log:$show_update_log
-        set_config LAST_UPDATE ([System.DateTime]::Now.ToString('o')) | Out-Null
+        set_lastupdate ([System.DateTime]::Now.ToString('o'))
         success 'Scoop was updated successfully!'
     }
 
@@ -96,18 +96,22 @@ if (-not ($apps -or $all)) {
         $apps | ForEach-Object {
             ($app, $global) = $_
             $status = app_status $app $global
-            # -f on an @version pin upgrades to the bucket HEAD; the target
-            # version is resolved (and warned) by update(), not guessed here
-            $ver = Select-CurrentVersion -AppName $app -Global:$global
-            $pin = install_info $app $ver $global
-            $is_pin = $force -and !$pin.bucket -and ($pin.url -eq (usermanifest $app))
-            if ($status.installed -and ($force -or $status.outdated)) {
+            $is_pin = $status.pinned
+            if ($status.installed -and ($force -or $status.outdated -or $status.renamed)) {
                 if (!$status.hold) {
+                    if ($is_pin -and !$force) {
+                        $app_key = app_key $app $global
+                        if (!$failed.ContainsKey($app_key)) { $failed[$app_key] = "skipped: pinned to version $($status.version)" }
+                        warn "'$app' is pinned to version $($status.version), $($status.latest_version) is available.`nUse 'scoop update -f $app$(if ($global) { ' --global' })' to install the new version."
+                        return
+                    }
                     $outdated += applist $app $global
-                    $latest = if ($is_pin) { 'HEAD (forced)' } else { $status.latest_version }
+                    $latest = if ($status.renamed) { $status.renamed } elseif ($force -and $is_pin) { 'HEAD (forced)' } else { $status.latest_version }
                     Write-Host -f yellow ("$app`: $($status.version) -> $latest{0}" -f ('', ' (global)')[$global])
                 } else {
-                    warn "'$app' is held to version $($status.version)"
+                    $app_key = app_key $app $global
+                    if (!$failed.ContainsKey($app_key)) { $failed[$app_key] = "skipped: held to version $($status.version)" }
+                    warn "'$app' is held to version $($status.version)`nUse 'scoop unhold $app$(if ($global) { ' --global' })' to enable updates."
                 }
             } elseif ($apps_param -ne '*' -and !$all) {
                 if ($status.installed) {
@@ -127,24 +131,16 @@ if (-not ($apps -or $all)) {
         if ($outdated.Length -gt 1) {
             Write-Host -f DarkCyan "Updating $($outdated.Length) outdated apps:"
         } elseif ($outdated.Length -eq 0) {
-            Write-Host -f Green "Latest versions for all apps are installed! For more information try 'scoop status'"
+            if ($failed.Count -eq 0) {
+                Write-Host -f Green "Latest versions for all apps are installed! For more information try 'scoop status'"
+            }
         } else {
             Write-Host -f DarkCyan 'Updating one outdated app:'
         }
     }
 
     $suggested = @{}
-    # $outdated is a list of ($app, $global) tuples
-    $outdated | ForEach-Object {
-    $current = $_
-    try {
-        update_app @current $force $quiet $independent $suggested $failed $use_cache $check_hash
-    } catch {
-        $key = if ($current[1]) { "$($current[0]) (global)" } else { $current[0] }
-        $failed[$key] = $_.Exception.Message
-        error $_.Exception.Message
-    }
-}
+    update_apps $outdated $force $quiet $independent $suggested $failed $use_cache $check_hash
 
     show_suggestions $suggested
     $failed_count = show_failed_apps $failed 'update'

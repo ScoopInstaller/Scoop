@@ -6,15 +6,65 @@ function nightly_version($quiet = $false) {
 }
 
 function failed_deps($manifest, $failed) {
-    @($manifest.depends | Where-Object { $_ } | ForEach-Object { (parse_app $_)[0] } | Where-Object {
-            ($failed[$_] -and $failed[$_] -notlike 'skipped:*') -or
-            ($failed["$_ (global)"] -and $failed["$_ (global)"] -notlike 'skipped:*')
+    @(foreach ($spec in @($manifest.depends | Where-Object { $_ })) {
+            $dep, $dep_bucket, $null = parse_app $spec
+            $lookup = if ($dep_bucket) { "$dep_bucket/$dep" } else { $dep }
+            $names = @($dep, (Get-Manifest $lookup)[0] | Select-Object -Unique)
+            foreach ($name in $names) {
+                $reason = @($failed[$name], $failed["$name (global)"]) |
+                    Where-Object { $_ -and $_ -notmatch '^(skipped|blocked): ' } | Select-Object -First 1
+                if ($reason) {
+                    $name
+                    break
+                }
+            }
         })
+}
+
+function test_version_chars($version) {
+    # keep the regex semantically synced with the one in schema.json
+    if ($version -match '^[A-Za-z0-9_.+\-]+\z') {
+        return $true
+    }
+    error "Manifest version has unsupported character '$version'."
+    return $false
+}
+
+function report_failed_deps($manifest, $app, $app_key, $failed) {
+    $failed_deps = failed_deps $manifest $failed
+    if ($failed_deps.Count -eq 0) { return $false }
+    error "'$app' depends on $($failed_deps -join ', '), which failed."
+    $failed[$app_key] = "dependency failed: $($failed_deps -join ', ')"
+    return $true
+}
+
+function prepare_app($app, $architecture, $global, $manifest, $bucket, $version, $use_cache = $true, $check_hash = $true, $dir) {
+    if (!$dir) { $dir = versiondir $app $version $global }
+    ensure $dir | Out-Null
+    $fname = @((url $manifest $architecture) | ForEach-Object { url_filename $_ })
+    $hashes = @((hash $manifest $architecture)) | Where-Object { $_ }
+    $key = if ($check_hash -and $hashes.Count) {
+        ConvertTo-Json -Compress @($hashes, $fname, (extract_dir $manifest $architecture), (extract_to $manifest $architecture), [bool]$manifest.innosetup)
+    } else { '' }
+    $marker = "$dir\.scoop-extracted"
+    $extracted = (Get-Content -LiteralPath $marker -Raw -ErrorAction SilentlyContinue) -join ''
+    if ($use_cache -and $key -and $extracted.Trim() -eq $key) {
+        return [PSCustomObject]@{ dir = $dir; fname = $fname }
+    }
+    # a junction is deleted with its target, so the persisted data is unlinked first
+    unlink_persist_data $manifest $dir
+    Remove-Item -LiteralPath $dir -Recurse -Force
+    ensure $dir | Out-Null
+    $download = Invoke-ScoopDownload $app $version $manifest $bucket $architecture $dir $use_cache $check_hash
+    if ($null -eq $download) { return $null }
+    Invoke-Extraction -Path $dir -Name $download -Manifest $manifest -ProcessorArchitecture $architecture
+    if ($key) { [IO.File]::WriteAllText($marker, $key) }
+    return [PSCustomObject]@{ dir = $dir; fname = $download }
 }
 
 function install_app($app, $architecture, $global, $suggested, $failed, $use_cache = $true, $check_hash = $true) {
     $app, $manifest, $bucket, $url = Get-Manifest $app
-    $app_key = if ($global) { "$app (global)" } else { $app }
+    $app_key = app_key $app $global
 
     if (!$manifest) {
         error "Couldn't find manifest for '$app'$(if ($bucket) { " from '$bucket' bucket" } elseif ($url) { " at '$url'" })."
@@ -28,14 +78,12 @@ function install_app($app, $architecture, $global, $suggested, $failed, $use_cac
         $failed[$app_key] = 'invalid manifest'
         return
     }
-    if ($version -match '[^\w\.\-\+_]') {
-        error "Manifest version has unsupported character '$($matches[0])'."
+    if (!(test_version_chars $version)) {
         $failed[$app_key] = 'invalid manifest'
         return
     }
 
-    $is_nightly = $version -eq 'nightly'
-    if ($is_nightly) {
+    if ($version -eq 'nightly') {
         $version = nightly_version
         $check_hash = $false
     }
@@ -46,14 +94,10 @@ function install_app($app, $architecture, $global, $suggested, $failed, $use_cac
         $failed[$app_key] = 'unsupported architecture'
         return
     }
-    $failed_deps = failed_deps $manifest $failed
-    if ($failed_deps.Count -gt 0) {
-        error "'$app' depends on $($failed_deps -join ', '), which failed."
-        $failed[$app_key] = "dependency failed: $($failed_deps -join ', ')"
-        return
-    }
+    if (report_failed_deps $manifest $app $app_key $failed) { return }
 
-    if ((get_config SHOW_MANIFEST $false) -and ($MyInvocation.ScriptName -notlike '*scoop-update*')) {
+    # the update flow lives in 'lib/update.ps1' as well as in 'scoop-update.ps1'
+    if ((get_config SHOW_MANIFEST $false) -and ($MyInvocation.ScriptName -notlike '*update.ps1')) {
         Write-Host "Manifest: $app.json"
         $style = get_config CAT_STYLE
         if ($style) {
@@ -69,18 +113,49 @@ function install_app($app, $architecture, $global, $suggested, $failed, $use_cac
         }
     }
     Write-Output "Installing '$app' ($version) [$architecture]$(if ($bucket) { " from '$bucket' bucket" } elseif ($url -like (usermanifestsdir) + '\*') { ' from generated manifest' } else { " from '$url'" })"
-    $linked = $false
+
+    $prepared = $null
     try {
-        $dir = ensure (versiondir $app $version $global)
+        $prepared = prepare_app $app $architecture $global $manifest $bucket $version $use_cache $check_hash
+    } catch {
+        # the failure belongs to this app, not to the name it was requested with
+        $failed[$app_key] = $_.Exception.Message
+        error $_.Exception.Message
+        return
+    }
+    if (!$prepared) {
+        $failed[$app_key] = 'download failed'
+        return
+    }
+    install_version $app $manifest $version $architecture $global $bucket $url $suggested $failed $prepared.dir $prepared.fname
+}
+
+function uninstall_version($app, $manifest, $version, $architecture, $global, $failed, $dir, $action, $reason = 'running process') {
+    $app_key = app_key $app $global
+    Invoke-HookScript -HookType 'pre_uninstall' -Manifest $manifest -Arch $architecture
+    if (block_running_app $app $global $app_key $failed $action $reason) { return }
+    try {
+        Test-Path $dir -ErrorAction Stop | Out-Null
+    } catch [UnauthorizedAccessException] {
+        error "Access denied: $dir. You might need to restart."
+        $failed[$app_key] = 'access denied'
+        return
+    }
+    Write-Host "Uninstalling '$app' ($version)"
+    if (!(Invoke-Installer -Path $dir -Manifest $manifest -ProcessorArchitecture $architecture -Global:$global -Uninstall)) {
+        $failed[$app_key] = 'uninstaller failed'
+    }
+}
+
+function install_version($app, $manifest, $version, $architecture, $global, $bucket, $url, $suggested, $failed, $dir, $fname) {
+    $app_key = app_key $app $global
+    $linked = $false
+    # the installation modifies the extracted files, so they cannot be reused afterwards
+    Remove-Item -LiteralPath "$dir\.scoop-extracted" -Force -ErrorAction SilentlyContinue
+    try {
         $original_dir = $dir # keep reference to real (not linked) directory
         $persist_dir = persistdir $app $global
 
-        $fname = Invoke-ScoopDownload $app $version $manifest $bucket $architecture $dir $use_cache $check_hash
-        if ($null -eq $fname) {
-            $failed[$app_key] = 'download failed'
-            return
-        }
-        Invoke-Extraction -Path $dir -Name $fname -Manifest $manifest -ProcessorArchitecture $architecture
         Invoke-HookScript -HookType 'pre_install' -Manifest $manifest -ProcessorArchitecture $architecture
 
         if (!(Invoke-Installer -Path $dir -Name $fname -Manifest $manifest -ProcessorArchitecture $architecture -AppName $app -Global:$global)) {
@@ -88,6 +163,7 @@ function install_app($app, $architecture, $global, $suggested, $failed, $use_cac
             return
         }
         ensure_install_dir_not_in_path $dir $global
+        $null = Get-ShimEnvSplit $manifest $architecture $dir $persist_dir $version -Validate
         $dir = link_current $dir
         $linked = $true
         link_app $manifest $dir $original_dir $persist_dir $global $architecture
@@ -208,7 +284,15 @@ function Invoke-HookScript {
         Write-Host "Running $HookType script... " -NoNewline
         $script:deprecatedWarned = @{}
         try {
-            Invoke-Command ([scriptblock]::Create($script -join "`r`n"))
+            $hookCompleted = $false
+            # A stray 'break'/'continue' unwinds to the nearest loop; this one absorbs it, leaving the flag unset.
+            foreach ($once in @(1)) {
+                Invoke-Command ([scriptblock]::Create($script -join "`r`n"))
+                $hookCompleted = $true
+            }
+            if (!$hookCompleted) {
+                throw "Hook script '$HookType' aborted."
+            }
         } catch {
             Write-Host 'Error.' -ForegroundColor DarkRed
             throw
@@ -223,7 +307,12 @@ function Invoke-HookScript {
 # Returns the 'current' junction directory if in use, otherwise
 # the version directory.
 function link_current($versiondir) {
-    if (get_config NO_JUNCTION) { return $versiondir.ToString() }
+    if (get_config NO_JUNCTION) {
+        # without a junction the version with the newest install record is the current one
+        Get-ChildItem -LiteralPath $versiondir -Filter '*install.json' -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.LastWriteTimeUtc = [datetime]::UtcNow }
+        return $versiondir.ToString()
+    }
 
     $currentdir = "$(Split-Path $versiondir)\current"
 
@@ -268,11 +357,19 @@ function unlink_current($versiondir) {
 
 # The caller links 'current' first, so $dir is the linked directory.
 function link_app($manifest, $dir, $original_dir, $persist_dir, $global, $architecture) {
-    New-ShimFromManifest $manifest $dir $global $architecture
+    $version = Split-Path $original_dir -Leaf
+    $env_set = arch_specific 'env_set' $manifest $architecture
+    if ($env_set -and (arch_specific 'shortcuts' $manifest $architecture)) {
+        $dp0 = $env_set | Get-Member -MemberType NoteProperty | Where-Object { $env_set.$($_.Name) -match '%~dp0' }
+        if ($dp0) {
+            warn "Start-menu shortcuts launch the executable directly and do not receive shim-only '%~dp0' environment values; use '`$dir' for a value needed by shortcuts."
+        }
+    }
+    env_set $manifest $dir $persist_dir $global $architecture $version
+    New-ShimFromManifest $manifest $dir $global $architecture $persist_dir $version
     create_startmenu_shortcuts $manifest $dir $global $architecture
     install_psmodule $manifest $dir $global
-    env_set $manifest $global $architecture
-    env_add_path $manifest $dir $persist_dir $global $architecture
+    env_add_path $manifest $dir $persist_dir $global $architecture $version
     # unlink all potential old link before re-persisting
     unlink_persist_data $manifest $original_dir
     # persist data
@@ -281,6 +378,7 @@ function link_app($manifest, $dir, $original_dir, $persist_dir, $global, $archit
 }
 
 function unlink_app($app, $manifest, $dir, $persist_dir, $global, $architecture) {
+    $version = Split-Path $dir -Leaf
     Remove-ShimFromManifest $app $manifest $global $architecture
     rm_startmenu_shortcuts $manifest $global $architecture
     # If a junction was used during install, that will have been used
@@ -288,8 +386,8 @@ function unlink_app($app, $manifest, $dir, $persist_dir, $global, $architecture)
     # directory.
     $refdir = unlink_current $dir
     uninstall_psmodule $manifest $refdir $global
-    env_rm_path $manifest $refdir $persist_dir $global $architecture
-    env_rm $manifest $global $architecture
+    env_rm_path $manifest $refdir $persist_dir $global $architecture $version
+    env_rm $manifest $refdir $persist_dir $global $architecture $version
     # unlink all potential old link before doing recursive Remove-Item
     unlink_persist_data $manifest $dir
 }
@@ -325,36 +423,39 @@ function find_dir_or_subdir($path, $dir) {
     return [string]::join(';', $fixed), $removed
 }
 
-function expand_vars($str, $dir, $persist_dir) {
-    if ($str -match '^\$') { $expanded = $ExecutionContext.InvokeCommand.ExpandString($str) }
+function expand_vars($str, $dir, $persist_dir, $version, $known) {
+    if ($str -match '^\$') {
+        $expanded = Expand-ShimEnvValue $str $version $dir $persist_dir $known
+        # an expression outside the known set stayed literal, and a literal is not a path
+        if (![System.IO.Path]::IsPathRooted($expanded)) { return }
+    }
     elseif ($str -match '^%') { return }
     elseif ([System.IO.Path]::IsPathRooted($str)) { $expanded = $str }
     else { $expanded = Join-Path $dir $str | Get-AbsolutePath }
     if ((is_in_dir $dir $expanded) -or (is_in_dir $persist_dir $expanded)) { $expanded }
 }
 
-function env_paths($manifest, $dir, $persist_dir, $arch) {
+function env_paths($manifest, $dir, $persist_dir, $arch, $version = $null) {
     $env_add_path = arch_specific 'env_add_path' $manifest $arch
     if (!$env_add_path) { return }
     $dir = $dir.TrimEnd('\')
-    $env_set = arch_specific 'env_set' $manifest $arch
-    $names = if ($env_set) { @($env_set | Get-Member -MemberType NoteProperty | ForEach-Object { $_.Name }) } else { @() }
+    $values = @{}
+    Get-ShimEnvSet $manifest $arch $dir $persist_dir $version | ForEach-Object { $values[$_.Name] = $_.Value }
     $env_add_path.Where({ $_ }).ForEach({
         $item = $_
         if ($item -match '^%(.+)%$') {
             $name = $Matches[1]
-            if ($name -in $names) {
-                $expanded = $ExecutionContext.InvokeCommand.ExpandString($env_set.$name)
-                if ((is_in_dir $dir $expanded) -or (is_in_dir $persist_dir $expanded)) { $expanded }
+            if ($values.ContainsKey($name)) {
+                if ((is_in_dir $dir $values[$name]) -or (is_in_dir $persist_dir $values[$name])) { $values[$name] }
             }
         } else {
-            expand_vars $item $dir $persist_dir
+            expand_vars $item $dir $persist_dir $version $values
         }
     }).Where({ $_ })
 }
 
-function env_add_path($manifest, $dir, $persist_dir, $global, $arch) {
-    $path = env_paths $manifest $dir $persist_dir $arch
+function env_add_path($manifest, $dir, $persist_dir, $global, $arch, $version = $null) {
+    $path = env_paths $manifest $dir $persist_dir $arch $version
     if ($path) {
         if (get_config USE_ISOLATED_PATH) {
             # %SCOOP_PATH% is expanded from the process value, keep it in sync with the stored one
@@ -370,35 +471,34 @@ function env_add_path($manifest, $dir, $persist_dir, $global, $arch) {
     }
 }
 
-function env_rm_path($manifest, $dir, $persist_dir, $global, $arch) {
-    $path = env_paths $manifest $dir $persist_dir $arch
+function env_rm_path($manifest, $dir, $persist_dir, $global, $arch, $version = $null) {
+    $path = env_paths $manifest $dir $persist_dir $arch $version
     if ($path) {
         Remove-Path -Path $path -Global:$global # TODO: Remove after forced isolating Scoop path
         Remove-Path -Path $path -TargetEnvVar $scoopPathEnvVar -Global:$global
     }
 }
 
-function env_set($manifest, $global, $arch) {
-    $env_set = arch_specific 'env_set' $manifest $arch
-    if ($env_set) {
-        $env_set | Get-Member -MemberType NoteProperty | ForEach-Object {
-            $name = $_.Name
-            $val = $ExecutionContext.InvokeCommand.ExpandString($env_set.$($name))
-            Write-Output "Setting $(if ($global) {'system'} else {'user'}) environment variable: $([char]0x1b)[34m$name$([char]0x1b)[0m = $([char]0x1b)[35m$val$([char]0x1b)[0m"
-            Set-EnvVar -Name $name -Value $val -Global:$global
-            Set-Content env:\$name $val
-        }
+function env_set($manifest, $dir, $persist_dir, $global, $arch, $version = $null) {
+    if ($null -eq $version) { $version = $manifest.version }
+    $split = Get-ShimEnvSplit $manifest $arch $dir $persist_dir $version -Validate
+    foreach ($entry in $split.Unsaved) {
+        warn "'$($entry.Name)' is not saved: its value uses '%~dp0', which only a shim can resolve."
+    }
+    foreach ($entry in $split.Env) {
+        Write-Output "Setting $(if ($global) { 'system' } else { 'user' }) environment variable: $([char]0x1b)[34m$($entry.Name)$([char]0x1b)[0m = $([char]0x1b)[35m$($entry.Value)$([char]0x1b)[0m"
+        # '%VAR%' is stored as written: the registry expands it at process start
+        Set-EnvVar -Name $entry.Name -Value $entry.Value -Global:$global
+        Set-Content "env:\$($entry.Name)" ([Environment]::ExpandEnvironmentVariables($entry.Value))
     }
 }
-function env_rm($manifest, $global, $arch) {
-    $env_set = arch_specific 'env_set' $manifest $arch
-    if ($env_set) {
-        $env_set | Get-Member -MemberType NoteProperty | ForEach-Object {
-            $name = $_.Name
-            Write-Output "Removing $(if ($global) {'system'} else {'user'}) environment variable: $([char]0x1b)[34m$name$([char]0x1b)[0m"
-            Set-EnvVar -Name $name -Value $null -Global:$global
-            if (Test-Path env:\$name) { Remove-Item env:\$name }
-        }
+
+function env_rm($manifest, $dir, $persist_dir, $global, $arch, $version = $null) {
+    # only what 'env_set' writes, not a value that lives in the shim
+    foreach ($entry in @(Get-ShimEnvSplit $manifest $arch $dir $persist_dir $version).Env) {
+        Write-Output "Removing $(if ($global) {'system'} else {'user'}) environment variable: $([char]0x1b)[34m$($entry.Name)$([char]0x1b)[0m"
+        Set-EnvVar -Name $entry.Name -Value $null -Global:$global
+        if (Test-Path "env:\$($entry.Name)") { Remove-Item "env:\$($entry.Name)" }
     }
 }
 
@@ -409,22 +509,6 @@ function show_notes($manifest, $dir, $original_dir, $persist_dir) {
         Write-Output (wraptext (substitute $manifest.notes @{ '$dir' = $dir; '$original_dir' = $original_dir; '$persist_dir' = $persist_dir }))
         Write-Output '-----'
     }
-}
-
-function all_installed($apps, $global) {
-    $apps | Where-Object {
-        $app, $null, $null = parse_app $_
-        installed $app $global
-    }
-}
-
-# returns (uninstalled, installed)
-function prune_installed($apps, $global) {
-    $installed = @(all_installed $apps $global)
-
-    $uninstalled = $apps | Where-Object { $installed -notcontains $_ }
-
-    return @($uninstalled), @($installed)
 }
 
 function ensure_none_failed($apps) {
@@ -451,16 +535,17 @@ function ensure_none_failed($apps) {
 
 function show_failed_apps($failed, $action = 'install') {
     if (!$failed -or $failed.Count -eq 0) { return 0 }
-    $errors = @($failed.Keys | Where-Object { $failed[$_] -notlike 'skipped:*' } | Sort-Object)
-    $skipped = @($failed.Keys | Where-Object { $failed[$_] -like 'skipped:*' } | Sort-Object)
+    $errors = @($failed.Keys | Where-Object { $failed[$_] -notmatch '^(skipped|blocked): ' } | Sort-Object)
+    $skipped = @($failed.Keys | Where-Object { $failed[$_] -match '^(skipped|blocked): ' } | Sort-Object)
+    $blocked = @($skipped | Where-Object { $failed[$_] -match '^blocked: ' })
     if ($errors.Count -gt 0) {
         error "Failed to $action`: $((@($errors | ForEach-Object { "$_ ($($failed[$_]))" })) -join ', ')"
     }
     if ($skipped.Count -gt 0) {
-        info "Skipped $action`: $((@($skipped | ForEach-Object { "$_ ($($failed[$_] -replace '^skipped: ', ''))" })) -join ', ')"
+        info "Skipped $action`: $((@($skipped | ForEach-Object { "$_ ($($failed[$_] -replace '^(skipped|blocked): ', ''))" })) -join ', ')"
     }
-    # skipped apps are reported but not counted as failures
-    return $errors.Count
+    # a blocked app is reported as skipped but still fails the command
+    return $errors.Count + $blocked.Count
 }
 
 function show_suggestions($suggested) {
@@ -599,18 +684,18 @@ function test_running_process($app, $global) {
     $running_processes = Get-Process | Where-Object { $_.Path -like "$processdir\*" } | Out-String
 
     if ($running_processes) {
-        if (get_config IGNORE_RUNNING_PROCESSES) {
-            warn "The following instances of `"$app`" are still running. Scoop is configured to ignore this condition."
-            Write-Host $running_processes
-            return $false
-        } else {
-            error "The following instances of `"$app`" are still running. Close them and try again."
-            Write-Host $running_processes
-            return $true
-        }
-    } else {
-        return $false
+        error "The following instances of `"$app`" are still running. Close them and try again."
+        Write-Host $running_processes
+        return $true
     }
+    return $false
+}
+
+function block_running_app($app, $global, $app_key, $failed, $action, $reason = 'running process') {
+    if (!(test_running_process $app $global)) { return $false }
+    Write-Host "Running process detected, skip $action."
+    $failed[$app_key] = "blocked: $reason"
+    return $true
 }
 
 # wrapper function to create junction links
