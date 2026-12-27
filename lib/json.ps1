@@ -25,7 +25,6 @@ function ConvertToPrettyJson {
 
         # configuration
         [String]$indent = ' ' * 4
-        [Bool]$unescapeString = $true
         [String]$eol = "`r`n"
 
         for ($i = 0; $i -lt $json.Length; $i++) {
@@ -50,16 +49,11 @@ function ConvertToPrettyJson {
                 $buffer = $json.Substring($i, 2)
                 ++$i
 
-                # Unescape unicode
-                if ($inString -and $unescapeString) {
-                    if ($buffer.Equals('\n')) {
-                        $buffer = "`n"
-                    } elseif ($buffer.Equals('\r')) {
-                        $buffer = "`r"
-                    } elseif ($buffer.Equals('\t')) {
-                        $buffer = "`t"
-                    } elseif ($buffer.Equals('\u')) {
-                        $buffer = [regex]::Unescape($json.Substring($i - 1, 6))
+                # Unescape unicode, but a raw control character is not valid JSON
+                if ($inString -and $buffer.Equals('\u')) {
+                    $decoded = [regex]::Unescape($json.Substring($i - 1, 6))
+                    if ([int][char]$decoded -ge 0x20) {
+                        $buffer = $decoded
                         $i += 4
                     }
                 }
