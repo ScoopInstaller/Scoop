@@ -15,6 +15,7 @@
 
 - **scoop-*:** Report failures in messages and exit codes ([#6846](https://github.com/ScoopInstaller/Scoop/pull/6846))
 - **scoop-cache:** Delete each cached file only once ([#6773](https://github.com/ScoopInstaller/Scoop/issues/6773))
+- **scoop:** Initialize function aliases even when WhatIf is enabled ([#6631](https://github.com/ScoopInstaller/Scoop/issues/6631))
 - **scoop-checkup:** Skip Defender check when `Get-MpPreference` fails ([#6745](https://github.com/ScoopInstaller/Scoop/issues/6745))
 - **scoop-cleanup, scoop-reset, scoop-uninstall, scoop-update:** Skip running apps and fail the command ([#6836](https://github.com/ScoopInstaller/Scoop/issues/6836))
 - **scoop-config:** Validate the proxy setting ([#6802](https://github.com/ScoopInstaller/Scoop/issues/6802))
