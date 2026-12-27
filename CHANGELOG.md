@@ -10,6 +10,7 @@
 - **shim:** Read `.shim` fields and body features ([#6827](https://github.com/ScoopInstaller/Scoop/issues/6827))
 - **shim:** Read the `env?:` prefix from a shim file ([#6857](https://github.com/ScoopInstaller/Scoop/issues/6857))
 - **core:** Extract `last_update` from config to a marker file ([#6858](https://github.com/ScoopInstaller/Scoop/issues/6858))
+- **scoop-cache:** Show human-readable file sizes in the cache listing ([#6672](https://github.com/ScoopInstaller/Scoop/issues/6672))
 
 ### Bug Fixes
 

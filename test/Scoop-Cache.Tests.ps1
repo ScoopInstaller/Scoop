@@ -64,3 +64,40 @@ Describe 'scoop cache rm' -Tag 'Scoop' {
         }
     }
 }
+
+Describe 'scoop cache show' -Tag 'Scoop' {
+    BeforeEach {
+        $cachedir = "$TestDrive\cache"
+        if (Test-Path -LiteralPath $cachedir) { Remove-Item -LiteralPath $cachedir -Recurse -Force }
+        New-Item -ItemType Directory $cachedir | Out-Null
+    }
+
+    It 'shows readable sizes with the app name and version' {
+        [IO.File]::WriteAllBytes("$cachedir\small#1.0#url", [byte[]]::new(512))
+        [IO.File]::WriteAllBytes("$cachedir\large#2.0#url", [byte[]]::new(2048))
+
+        $rows = @(& $cacheScript show 6>$null)
+
+        $rows.Count | Should-Be 2
+        ($rows | Where-Object Name -EQ 'small').Version | Should-Be '1.0'
+        ($rows | Where-Object Name -EQ 'small').Size | Should-Be '512 B'
+        ($rows | Where-Object Name -EQ 'large').Size | Should-Be (filesize 2048)
+        ($rows[0].PSObject.Properties.Name -join ',') | Should-Be 'Name,Version,Size'
+    }
+
+    It 'shows an empty file as 0 B for the requested app only' {
+        [IO.File]::WriteAllBytes("$cachedir\empty#3.0#url", [byte[]]::new(0))
+        [IO.File]::WriteAllBytes("$cachedir\other#1.0#url", [byte[]]::new(32))
+
+        $rows = @(& $cacheScript show empty 6>$null)
+
+        $rows.Count | Should-Be 1
+        $rows[0].Name | Should-Be 'empty'
+        $rows[0].Size | Should-Be '0 B'
+    }
+
+    It 'returns no rows for an empty cache' {
+        @(& $cacheScript show 6>$null).Count | Should-Be 0
+    }
+}
+
