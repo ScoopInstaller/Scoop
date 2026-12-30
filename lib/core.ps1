@@ -549,6 +549,10 @@ function Test-HelperInstalled {
     return ![String]::IsNullOrWhiteSpace((Get-HelperPath -Helper $Helper))
 }
 
+function Test-AppVersionPin($app, $install_info) {
+    return $install_info.pinned -eq $true -or (!$install_info.bucket -and $install_info.url -eq (usermanifest $app))
+}
+
 function app_status($app, $global) {
     $status = @{}
     $status.installed = installed $app $global
@@ -571,9 +575,9 @@ function app_status($app, $global) {
         $resolved, $resolved_bucket, $url = $app, $null, $install_info.url
         $manifest = manifest $app $null $install_info.url
     }
-    $status.pinned = (!$install_info.bucket -and $install_info.url -eq (usermanifest $app))
+    $status.pinned = Test-AppVersionPin $app $install_info
     $latest_manifest = $manifest
-    if ($status.pinned) {
+    if ($status.pinned -and !$install_info.bucket) {
         $scanned, $null = Find-AppBucket $app
         if ($scanned) { $latest_manifest = $scanned }
     }
