@@ -31,7 +31,7 @@ function url_manifest($url) {
     }
 }
 
-function Get-Manifest($app, $route = @()) {
+function Get-Manifest($app, $route = @(), [switch]$IgnoreInstalled) {
     $app = $app.TrimStart('/')
     $bucket, $manifest, $url, $deprecated_dir = $null
     $allow_migration = $true
@@ -43,7 +43,7 @@ function Get-Manifest($app, $route = @()) {
     } else {
         # 'bucket/app' form is an explicit bucket request; honor it instead of
         # reading install.json (which may carry a stale pin from a prior install)
-        if ($app -notmatch '^[^/]+/' -and (installed $app)) {
+        if (!$IgnoreInstalled -and $app -notmatch '^[^/]+/' -and (installed $app)) {
             $global = installed $app $true
             $ver = Select-CurrentVersion -AppName $app -Global:$global
             if (!$ver) {
@@ -104,7 +104,7 @@ function Get-Manifest($app, $route = @()) {
                     return $app, $null, $null, $null
                 }
                 $target = "$($migration.Bucket)/$($migration.App)"
-                $resolved = @(Get-Manifest $target (@($route) + $from))
+                $resolved = @(Get-Manifest $target (@($route) + $from) -IgnoreInstalled:$IgnoreInstalled)
                 if (!$resolved[1] -and $resolved[2] -and $resolved[2] -notin @(Get-LocalBucket)) {
                     error "App '$app' was moved to '$target'. $(Get-BucketAddHint $resolved[2])"
                 }
@@ -205,12 +205,14 @@ function manifest($app, $bucket, $url) {
     $manifest
 }
 
-function save_installed_manifest($app, $bucket, $dir, $url) {
+function save_installed_manifest($app, $bucket, $dir, $url, $manifest_path = $null) {
     if ($url) {
         $wc = New-Object Net.Webclient
         $wc.Headers.Add('User-Agent', (Get-UserAgent))
         $data = $wc.DownloadData($url)
         (Get-Encoding($wc)).GetString($data) | Out-UTF8File "$dir\scoop-manifest.json"
+    } elseif ($manifest_path) {
+        Copy-Item -LiteralPath $manifest_path -Destination "$dir\scoop-manifest.json" -Force -ErrorAction Stop
     } else {
         Copy-Item (manifest_path $app $bucket) "$dir\scoop-manifest.json"
     }
@@ -366,7 +368,7 @@ function Find-HistoricalManifestInGit($app, $bucket, $requestedVersion) {
     } catch { return $null }
 }
 
-function Find-HistoricalManifest($app, $bucket, $version) {
+function Find-HistoricalManifest($app, $bucket, $version, $workspace) {
     # Orchestrates historical manifest lookup using available providers (DB → Git)
     $result = $null
 
@@ -374,7 +376,7 @@ function Find-HistoricalManifest($app, $bucket, $version) {
         $result = Find-HistoricalManifestInCache $app $bucket $version
         if ($result) {
             if ($result.ManifestText) {
-                $path = Write-ManifestToUserCache -App $app -ManifestText $result.ManifestText
+                $path = Write-ManifestToUserCache -App $app -ManifestText $result.ManifestText -Directory $workspace
                 return @{ path = $path; version = $result.version; source = $result.source }
             }
             return $result
@@ -385,7 +387,7 @@ function Find-HistoricalManifest($app, $bucket, $version) {
         $result = Find-HistoricalManifestInGit $app $bucket $version
         if ($result) {
             if ($result.ManifestText) {
-                $path = Write-ManifestToUserCache -App $app -ManifestText $result.ManifestText
+                $path = Write-ManifestToUserCache -App $app -ManifestText $result.ManifestText -Directory $workspace
                 return @{ path = $path; version = $result.version; source = $result.source }
             }
             return $result
@@ -395,17 +397,26 @@ function Find-HistoricalManifest($app, $bucket, $version) {
 }
 
 
-function generate_user_manifest($app, $bucket, $version) {
-    # 'autoupdate.ps1' 'buckets.ps1' 'manifest.ps1'
-    $app, $manifest, $bucket, $null = Get-Manifest "$bucket/$app"
-    if ("$($manifest.version)" -eq "$version") {
-        return manifest_path $app $bucket
+function Resolve-VersionedManifest($app, $bucket, $version, $workspace) {
+    $app, $manifest, $bucket, $url = Get-Manifest "$bucket/$app" -IgnoreInstalled:([bool]$workspace)
+    if (!$bucket) { $workspace = $null }
+    if ($manifest -and "$($manifest.version)" -eq "$version") {
+        $path = if ($bucket) { manifest_path $app $bucket } else { $url }
+        if ($workspace) {
+            ensure $workspace | Out-Null
+            $copy = Join-Path $workspace "$app.json"
+            Copy-Item -LiteralPath $path -Destination $copy -ErrorAction Stop
+            $path = $copy
+        }
+        return [pscustomobject]@{ Path = $path; Bucket = $bucket; Pinned = $false }
     }
 
     # Try historical providers via orchestrator
     info "Resolving historical manifest for '$app' ($version)"
-    $historicalResult = Find-HistoricalManifest $app $bucket $version
-    if ($historicalResult) { return $historicalResult.path }
+    $historicalResult = Find-HistoricalManifest $app $bucket $version $workspace
+    if ($historicalResult) {
+        return [pscustomobject]@{ Path = $historicalResult.path; Bucket = $bucket; Pinned = $true }
+    }
 
     # No historical manifest; try autoupdate if available
     if (!($manifest.autoupdate)) {
@@ -414,16 +425,23 @@ function generate_user_manifest($app, $bucket, $version) {
         warn "No historical manifest found for '$app@$version'; attempting autoupdate"
     }
 
-    ensure (usermanifestsdir) | Out-Null
-    $manifest_path = "$(usermanifestsdir)\$app.json"
+    if (!$workspace) { $workspace = usermanifestsdir }
+    ensure $workspace | Out-Null
+    $manifest_path = Join-Path $workspace "$app.json"
 
     try {
         Invoke-AutoUpdate $app $manifest_path $manifest $version $(@{ })
-        return $manifest_path
+        return [pscustomobject]@{ Path = $manifest_path; Bucket = $bucket; Pinned = $true }
     } catch {
         warn "Autoupdate failed for '$app@$version'"
         return $null
     }
+}
+
+function generate_user_manifest($app, $bucket, $version) {
+    # 'autoupdate.ps1' 'buckets.ps1' 'manifest.ps1'
+    $resolved = Resolve-VersionedManifest $app $bucket $version
+    if ($resolved) { return $resolved.Path }
 }
 
 function url($manifest, $arch) { arch_specific 'url' $manifest $arch }
@@ -437,10 +455,12 @@ function extract_to($manifest, $arch) { arch_specific 'extract_to' $manifest $ar
 function Write-ManifestToUserCache {
     param(
         [Parameter(Mandatory = $true, Position = 0)][string]$App,
-        [Parameter(Mandatory = $true, Position = 1)][string]$ManifestText
+        [Parameter(Mandatory = $true, Position = 1)][string]$ManifestText,
+        [string]$Directory
     )
-    ensure (usermanifestsdir) | Out-Null
-    $tempManifestPath = "$(usermanifestsdir)\$App.json"
+    if (!$Directory) { $Directory = usermanifestsdir }
+    ensure $Directory | Out-Null
+    $tempManifestPath = Join-Path $Directory "$App.json"
     $ManifestText | Out-UTF8File -FilePath $tempManifestPath
     return $tempManifestPath
 }

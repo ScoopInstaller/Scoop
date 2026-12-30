@@ -62,8 +62,12 @@ function prepare_app($app, $architecture, $global, $manifest, $bucket, $version,
     return [PSCustomObject]@{ dir = $dir; fname = $download }
 }
 
-function install_app($app, $architecture, $global, $suggested, $failed, $use_cache = $true, $check_hash = $true) {
+function install_app($app, $architecture, $global, $suggested, $failed, $use_cache = $true, $check_hash = $true, $source = $null) {
     $app, $manifest, $bucket, $url = Get-Manifest $app
+    if ($source) {
+        $bucket = $source.Bucket
+        $url = $null
+    }
     $app_key = app_key $app $global
 
     if (!$manifest) {
@@ -127,7 +131,9 @@ function install_app($app, $architecture, $global, $suggested, $failed, $use_cac
         $failed[$app_key] = 'download failed'
         return
     }
-    install_version $app $manifest $version $architecture $global $bucket $url $suggested $failed $prepared.dir $prepared.fname
+    $pinned = if ($source) { [bool]$source.Pinned } else { $false }
+    $manifest_path = if ($source) { $source.ManifestPath } else { $null }
+    install_version $app $manifest $version $architecture $global $bucket $url $suggested $failed $prepared.dir $prepared.fname $pinned $manifest_path
 }
 
 function uninstall_version($app, $manifest, $version, $architecture, $global, $failed, $dir, $action, $reason = 'running process') {
@@ -147,7 +153,7 @@ function uninstall_version($app, $manifest, $version, $architecture, $global, $f
     }
 }
 
-function install_version($app, $manifest, $version, $architecture, $global, $bucket, $url, $suggested, $failed, $dir, $fname) {
+function install_version($app, $manifest, $version, $architecture, $global, $bucket, $url, $suggested, $failed, $dir, $fname, $pinned = $false, $manifest_path = $null) {
     $app_key = app_key $app $global
     $linked = $false
     # the installation modifies the extracted files, so they cannot be reused afterwards
@@ -171,8 +177,10 @@ function install_version($app, $manifest, $version, $architecture, $global, $buc
         Invoke-HookScript -HookType 'post_install' -Manifest $manifest -ProcessorArchitecture $architecture
 
         # save info for uninstall
-        save_installed_manifest $app $bucket $dir $url
-        save_install_info @{ 'architecture' = $architecture; 'url' = $url; 'bucket' = $bucket } $dir
+        save_installed_manifest $app $bucket $dir $url $manifest_path
+        $install_info = @{ 'architecture' = $architecture; 'url' = $url; 'bucket' = $bucket }
+        if ($pinned) { $install_info['pinned'] = $true }
+        save_install_info $install_info $dir
 
         if ($manifest.suggest) {
             $suggested[$app] = $manifest.suggest

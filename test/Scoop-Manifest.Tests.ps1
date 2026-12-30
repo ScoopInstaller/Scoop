@@ -241,6 +241,83 @@ Describe 'Write-ManifestToUserCache' -Tag 'Scoop' {
     }
 }
 
+Describe 'Resolve-VersionedManifest' -Tag 'Scoop' {
+    It 'keeps the explicit bucket for the current version' {
+        Mock Get-Manifest -ParameterFilter { $app -eq 'extras/foo' } { 'foo', [pscustomobject]@{ version = '1.0.0' }, 'extras', $null }
+        Mock manifest_path { 'C:\buckets\extras\bucket\foo.json' }
+
+        $resolved = Resolve-VersionedManifest 'foo' 'extras' '1.0.0'
+
+        $resolved.Path | Should-Be 'C:\buckets\extras\bucket\foo.json'
+        $resolved.Bucket | Should-Be 'extras'
+        $resolved.Pinned | Should-BeFalse
+    }
+
+    It 'reports the resolved bucket for a bare app version' {
+        Mock Get-Manifest -ParameterFilter { $app -eq '/foo' } { 'foo', [pscustomobject]@{ version = '2.0.0' }, 'main', $null }
+        Mock manifest_path { 'C:\buckets\main\bucket\foo.json' }
+
+        $resolved = Resolve-VersionedManifest 'foo' $null '2.0.0'
+
+        $resolved.Path | Should-Be 'C:\buckets\main\bucket\foo.json'
+        $resolved.Bucket | Should-Be 'main'
+        $resolved.Pinned | Should-BeFalse
+    }
+
+    It 'keeps the bucket of a historical manifest and marks it pinned' {
+        Mock Get-Manifest -ParameterFilter { $app -eq 'extras/foo' } { 'foo', [pscustomobject]@{ version = '2.0.0' }, 'extras', $null }
+        Mock Find-HistoricalManifest { @{ path = 'C:\workspace\foo.json'; version = '1.0.0'; source = 'git_manifest:abc' } }
+        Mock info {}
+        Mock warn {}
+
+        $resolved = Resolve-VersionedManifest 'foo' 'extras' '1.0.0'
+
+        $resolved.Path | Should-Be 'C:\workspace\foo.json'
+        $resolved.Bucket | Should-Be 'extras'
+        $resolved.Pinned | Should-BeTrue
+    }
+
+    It 'keeps historical manifests for the same app from separate buckets' {
+        Mock Get-Manifest { 'foo', [pscustomobject]@{ version = '3.0.0' }, ($app -split '/')[0], $null }
+        Mock get_config { $name -eq 'USE_GIT_HISTORY' }
+        Mock Find-HistoricalManifestInGit {
+            @{
+                ManifestText = ([ordered]@{ version = $requestedVersion; description = $bucket } | ConvertTo-Json -Compress)
+                version      = $requestedVersion
+                source       = 'git_manifest:test'
+            }
+        }
+        Mock info {}
+
+        $first = Resolve-VersionedManifest 'foo' 'main' '1.0.0' (Join-Path $TestDrive 'first')
+        $second = Resolve-VersionedManifest 'foo' 'extras' '2.0.0' (Join-Path $TestDrive 'second')
+
+        (Split-Path -Leaf $first.Path) | Should-Be 'foo.json'
+        (Split-Path -Leaf $second.Path) | Should-Be 'foo.json'
+        (parse_json $first.Path).version | Should-Be '1.0.0'
+        (parse_json $first.Path).description | Should-Be 'main'
+        (parse_json $second.Path).version | Should-Be '2.0.0'
+        (parse_json $second.Path).description | Should-Be 'extras'
+    }
+
+    It 'keeps the bucket of an autoupdated manifest and marks it pinned' {
+        $umdir = Join-Path $env:TEMP 'ScoopTestsResolveUM'
+        Mock Get-Manifest -ParameterFilter { $app -eq 'extras/foo' } { 'foo', [pscustomobject]@{ version = '2.0.0'; autoupdate = @{} }, 'extras', $null }
+        Mock Find-HistoricalManifest { $null }
+        Mock ensure {}
+        Mock usermanifestsdir { $umdir }
+        Mock Invoke-AutoUpdate {}
+        Mock info {}
+        Mock warn {}
+
+        $resolved = Resolve-VersionedManifest 'foo' 'extras' '1.0.0'
+
+        $resolved.Path | Should-Be (Join-Path $umdir 'foo.json')
+        $resolved.Bucket | Should-Be 'extras'
+        $resolved.Pinned | Should-BeTrue
+    }
+}
+
 Describe 'generate_user_manifest (history-aware)' -Tag 'Scoop' {
     It 'returns manifest_path when versions match' {
         Mock Get-Manifest -ParameterFilter { $app -eq 'main/foo' } { 'foo', [pscustomobject]@{ version = '1.0.0' }, 'main', $null }

@@ -142,6 +142,60 @@ Describe 'install_app' -Tag 'Scoop' {
     }
 }
 
+Describe 'install_app install source record' -Tag 'Scoop' {
+    BeforeEach {
+        $script:appdir = Join-Path $TestDrive ([guid]::NewGuid())
+        $script:bucket_manifest = Join-Path $TestDrive ("bucket-" + [guid]::NewGuid() + '\foo.json')
+        New-Item -ItemType Directory -Path (Split-Path $script:bucket_manifest -Parent) -Force | Out-Null
+        [IO.File]::WriteAllText($script:bucket_manifest, '{"version":"1.0","url":"https://example.org/bucket.zip"}')
+        $script:source_manifest = Join-Path $TestDrive ("source-" + [guid]::NewGuid() + '\foo.json')
+        New-Item -ItemType Directory -Path (Split-Path $script:source_manifest -Parent) -Force | Out-Null
+        [IO.File]::WriteAllText($script:source_manifest, '{"version":"1.0","url":"https://example.org/source.zip"}')
+        Mock versiondir { "$script:appdir\$version" }
+        Mock Get-SupportedArchitecture { '64bit' }
+        Mock Invoke-ScoopDownload { @('foo.zip') }
+        Mock Invoke-Extraction {}
+        Mock Invoke-Installer { $true }
+        Mock ensure_install_dir_not_in_path {}
+        Mock link_current { $versiondir }
+        Mock link_app {}
+        Mock show_notes {}
+        Mock success {}
+        Mock error {}
+        Mock Write-Host {}
+        Mock manifest_path { $script:bucket_manifest }
+    }
+
+    It 'records the bucket instead of a generated manifest path' {
+        Mock Get-Manifest { 'foo', [PSCustomObject]@{ version = '1.0'; url = 'https://example.org/source.zip' }, $null, $app }
+        $source = [pscustomobject]@{ Bucket = 'extras'; ManifestPath = $script:source_manifest; Pinned = $true }
+        $failed = @{}
+
+        install_app 'C:\workspace\foo.json' '64bit' $false @{} $failed $true $true $source
+
+        $failed.Count | Should-Be 0
+        $record = parse_json "$script:appdir\1.0\scoop-install.json"
+        $record.bucket | Should-Be 'extras'
+        $record.url | Should-BeNull
+        $record.pinned | Should-BeTrue
+        (parse_json "$script:appdir\1.0\scoop-manifest.json").url | Should-Be 'https://example.org/source.zip'
+    }
+
+    It 'keeps an ordinary bucket install unpinned' {
+        Mock Get-Manifest { 'foo', [PSCustomObject]@{ version = '1.0'; url = 'https://example.org/bucket.zip' }, 'extras', $null }
+        $failed = @{}
+
+        install_app 'extras/foo' '64bit' $false @{} $failed
+
+        $failed.Count | Should-Be 0
+        $record = parse_json "$script:appdir\1.0\scoop-install.json"
+        $record.bucket | Should-Be 'extras'
+        $record.url | Should-BeNull
+        $record.pinned | Should-BeNull
+        (parse_json "$script:appdir\1.0\scoop-manifest.json").url | Should-Be 'https://example.org/bucket.zip'
+    }
+}
+
 Describe 'prepare_app' -Tag 'Scoop' {
     BeforeEach {
         Mock Invoke-ScoopDownload { @('foo.zip') }
@@ -1053,6 +1107,19 @@ Describe 'update_app' -Tag 'Scoop' {
 
         Should-Invoke -CommandName Write-Host -Times 1 -ParameterFilter { $Object -like '*3.24.0 -> 3.24.1*' }
         Should-Invoke -CommandName Find-AppBucket -Times 1
+    }
+
+    It 'upgrades a pinned historical bucket install from its recorded bucket with -f' {
+        Mock test_running_process { $false }
+        Mock install_info { [PSCustomObject]@{ architecture = $script:architecture; bucket = 'extras'; pinned = $true } }
+        Mock manifest { [PSCustomObject]@{ version = '3.24.1'; url = 'https://example.org/foo.zip' } }
+        $failed = @{}
+
+        update_app 'foo' $false $true $true $false @{} $failed
+
+        Should-Invoke -CommandName Write-Host -Times 1 -ParameterFilter { $Object -like '*3.24.0 -> 3.24.1*' }
+        Should-Invoke -CommandName Find-AppBucket -Times 0
+        Should-Invoke -CommandName install_version -Times 1 -ParameterFilter { $bucket -eq 'extras' }
     }
 
     It 'replaces the version of an install already recorded as failed' {

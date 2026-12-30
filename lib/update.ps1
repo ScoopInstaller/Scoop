@@ -566,8 +566,8 @@ function update_app($app, $global, $force = $false, $quiet = $false, $independen
     $url = $install.url
 
     # -f on an @version pin re-resolves against the bucket HEAD
-    $pin_broken = $force -and $null -eq $bucket -and ($url -eq (usermanifest $app))
-    if ($pin_broken) {
+    $pin_broken = $force -and (Test-AppVersionPin $app $install)
+    if ($pin_broken -and !$bucket) {
         $scanned, $bucket = Find-AppBucket $app
         if ($scanned) {
             $manifest = $scanned
